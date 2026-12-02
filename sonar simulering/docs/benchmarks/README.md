@@ -41,6 +41,40 @@ and a single frozen water snapshot per scan. Point-scatterer stress and
 perfectly smooth walls are deliberately extreme. These results describe the
 tested scenarios and do not establish field accuracy or failure rates.
 
+## Balanced in expected pool conditions
+
+A separate run evaluated Balanced in [12 scenarios](balanced-normal-pool.csv)
+for a level sonar in the 50 × 25 × 3 m pool. All used a 50 m receive range and
+1200 range bins, with the perpendicular distance to every wall inside the
+receive window. The run varied position, yaw and depth, including positions
+near a wall and near a corner. It also included gentle flow, weak particle
+clutter and illustrative RMS wall roughness from 0.075 to 0.35 mm. One case
+combined those factors with an 80 µs pulse. These settings represent expected
+operating conditions as modeled and still require calibration in the pool.
+
+| Balanced metric | Expected conditions | Broad suite |
+| --- | ---: | ---: |
+| Two-axis estimates | 12/12 | 20/23 |
+| Within 10 cm | 12/12 | 19/23 |
+| Median error when returned | 1.38 cm | 1.03 cm |
+| Worst returned error | 2.01 cm | 15.29 m |
+| Missing two-axis estimate | 0 | 3 |
+
+All 12 cases found four wall candidates. For the same off-centre pose, the
+estimate was unchanged at the reported precision after 60 and 180 s of
+gentle flow. The largest error, 2.01 cm, came from the case combining gentle
+flow, weak particles, higher background and the longer pulse.
+
+The two suites overlap in some baseline scenarios and serve different purposes.
+The broad suite deliberately includes perfectly smooth walls, strong point
+scatterers, a deliberately out-of-range wall and several simultaneous stressors.
+The expected-conditions suite excludes those cases and adds more poses inside
+the coverage envelope. Its slightly higher median reflects a different mix of
+scenes. The main difference is that this run returned a tight cluster of
+estimates with no missing positions or large outliers. This supports testing
+Balanced first in the pool, where recorded Ping360 scans and measured positions
+are needed to quantify real accuracy.
+
 ## Reproduce
 
 Run from `sonar simulering` with CMake and a C++17 compiler. The benchmark runs
@@ -50,6 +84,7 @@ without raylib and writes CSV to standard output.
 cmake -S . -B build-pool-benchmark -DCMAKE_BUILD_TYPE=Release -DSONAR_BUILD_BENCHMARK=ON
 cmake --build build-pool-benchmark --config Release --target sonar_pool_benchmark
 ./build-pool-benchmark/sonar_pool_benchmark examples/pool.cfg
+./build-pool-benchmark/sonar_pool_benchmark examples/pool.cfg --balanced-normal
 ```
 
 The recorded run used GCC 13.1 on Windows with Ninja. With that build the

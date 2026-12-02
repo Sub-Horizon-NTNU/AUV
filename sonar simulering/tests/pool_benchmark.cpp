@@ -5,12 +5,13 @@
 #include <exception>
 #include <iomanip>
 #include <iostream>
+#include <string_view>
 
 namespace {
 
 constexpr double radians = 3.14159265358979323846 / 180;
 
-void run_case(const char *name, const sonar::Config &config) {
+void run_case(const char *name, const sonar::Config &config, bool balanced_only = false) {
     const auto &s = config.settings;
     const auto &p = config.pose;
     viewer::ScanProfiles scan;
@@ -27,7 +28,7 @@ void run_case(const char *name, const sonar::Config &config) {
                                                  viewer::FilterStrength::Balanced,
                                                  viewer::FilterStrength::Strict};
     constexpr const char *labels[]{"Relaxed", "Balanced", "Strict"};
-    for (std::size_t i = 0; i < 3; ++i) {
+    for (std::size_t i = balanced_only ? 1 : 0; i < (balanced_only ? 2U : 3U); ++i) {
         viewer::InferenceOptions options;
         options.set_strength(strengths[i]);
         options.pulse_width_m = s.sound_speed_m_s * s.transmit_duration_us * 0.5e-6;
@@ -54,12 +55,55 @@ void run_case(const char *name, const sonar::Config &config) {
     }
 }
 
+void run_normal_cases(const sonar::Config &base) {
+    const auto run = [&](const char *name, sonar::Vec3 position, double yaw, auto change) {
+        auto config = base;
+        config.pose.position_m = position;
+        config.pose.yaw_deg = yaw;
+        change(config.settings);
+        run_case(name, config, true);
+    };
+    const auto standard = [](auto &) {};
+    const auto gentle = [](auto &s) {
+        s.water_current_x_m_s = .03;
+        s.water_current_y_m_s = .01;
+        s.water_time_s = 60;
+    };
+    const auto weak_particles = [](auto &s) {
+        s.volume_scatterers = 128;
+        s.volume_strength = .0005;
+    };
+    run("centre", {25, 12.5, 1.5}, 0, standard);
+    run("off_centre", {10, 7.5, 1.5}, 17, standard);
+    run("near_corner", {2, 2, 1.5}, 37, standard);
+    run("along_wall", {28, 1.5, 1.4}, 82, standard);
+    run("mid_pool_shallower", {32, 16, 2.2}, 125, standard);
+    run("lower_in_water", {13, 17, 0.8}, 24, standard);
+    run("gentle_flow_60s", {10, 7.5, 1.5}, 17, gentle);
+    run("gentle_flow_180s", {10, 7.5, 1.5}, 17, [&](auto &s) {
+        gentle(s);
+        s.water_time_s = 180;
+    });
+    run("low_particle_clutter", {10, 7.5, 1.5}, 17, weak_particles);
+    run("smoother_wall", {10, 7.5, 1.5}, 17, [](auto &s) { s.surface_roughness_m = .000075; });
+    run("rougher_wall", {10, 7.5, 1.5}, 17, [](auto &s) { s.surface_roughness_m = .00035; });
+    run("gentle_flow_and_weak_clutter", {35, 6, 1.3}, 55, [&](auto &s) {
+        gentle(s);
+        weak_particles(s);
+        s.volume_seed = 7;
+        s.water_backscatter_per_m *= 3;
+        s.surface_roughness_m = .00025;
+        s.transmit_duration_us = 80;
+    });
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
     try {
-        if (argc != 2) {
-            std::cerr << "Usage: sonar_pool_benchmark examples/pool.cfg\n";
+        const bool normal = argc == 3 && std::string_view(argv[2]) == "--balanced-normal";
+        if (argc != 2 && !normal) {
+            std::cerr << "Usage: sonar_pool_benchmark examples/pool.cfg [--balanced-normal]\n";
             return 1;
         }
         auto base = sonar::read_config(argv[1]);
@@ -74,6 +118,10 @@ int main(int argc, char **argv) {
                "roughness_m,range_m,bins,pulse_us,max_contacts,return_reflections,walls,"
                "observed_axes,true_center_x_m,true_center_y_m,estimated_center_x_m,"
                "estimated_center_y_m,error_m\n";
+        if (normal) {
+            run_normal_cases(base);
+            return 0;
+        }
         run_case("center", base);
         base.pose.position_m = {10, 7.5, 1.5};
         run_case("off_center", base);
