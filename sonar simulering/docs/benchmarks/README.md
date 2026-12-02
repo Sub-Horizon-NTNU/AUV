@@ -75,6 +75,14 @@ estimates with no missing positions or large outliers. This supports testing
 Balanced first in the pool, where recorded Ping360 scans and measured positions
 are needed to quantify real accuracy.
 
+## Three-box comparison
+
+The initial [three-box run](balanced-three-obstacles.csv) compared Balanced at
+the same three poses with and without obstacles. All six scans returned both
+axes. With the boxes, position errors were 0.13 m at the centre, 17.49 m with
+a box in front of the end wall, and 19.42 m near a corner. The three control
+scans were within 1.04 cm. The six-box preset has no recorded result here.
+
 ## Reproduce
 
 Run from `sonar simulering` with CMake and a C++17 compiler. The benchmark runs
@@ -85,6 +93,8 @@ cmake -S . -B build-pool-benchmark -DCMAKE_BUILD_TYPE=Release -DSONAR_BUILD_BENC
 cmake --build build-pool-benchmark --config Release --target sonar_pool_benchmark
 ./build-pool-benchmark/sonar_pool_benchmark examples/pool.cfg
 ./build-pool-benchmark/sonar_pool_benchmark examples/pool.cfg --balanced-normal
+./build-pool-benchmark/sonar_pool_benchmark examples/pool.cfg --balanced-obstacles
+./build-pool-benchmark/sonar_pool_benchmark examples/pool.cfg --balanced-six-obstacles
 ```
 
 The recorded run used GCC 13.1 on Windows with Ninja. With that build the

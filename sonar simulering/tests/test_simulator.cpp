@@ -313,6 +313,30 @@ void uniform_water_backscatter() {
           "continuous water return does not fabricate point echoes");
 }
 
+void obstacle_echo_and_shadow() {
+    std::istringstream input("obstacle_count=3\nreturn_model=receiver_paths\nsonar_x_m=1\n");
+    auto config = sonar::read_config(input);
+    config.settings.horizontal_rays = 1;
+    config.settings.vertical_rays = 1;
+    config.settings.max_outward_hits = 1;
+    const auto blocked = sonar::simulate_ping(config, 0);
+    const auto obstacle_echo =
+        std::find_if(blocked.echoes.begin(), blocked.echoes.end(), [](const auto &echo) {
+            return echo.return_kind == sonar::ReturnKind::SpecularReceiver;
+        });
+    check(obstacle_echo != blocked.echoes.end() && obstacle_echo->path[1].obstacle_id == 1,
+          "normal incidence reflects from the first box");
+    near(obstacle_echo->apparent_range_m, 2, "range to box face");
+    check(std::all_of(blocked.echoes.begin(), blocked.echoes.end(),
+                      [](const auto &echo) { return echo.path[1].obstacle_id == 1; }),
+          "the wall behind the box is shadowed");
+    config.obstacle_count = 0;
+    const auto clear = sonar::simulate_ping(config, 0);
+    check(!clear.echoes.empty() && clear.echoes.front().path[1].obstacle_id == 0,
+          "disabling boxes restores returns from the pool wall");
+    near(clear.echoes.front().apparent_range_m, 9, "range to clear wall");
+}
+
 void water_current_advects_scattering() {
     std::istringstream input("water_current_x_m_s=0.1\nwater_current_y_m_s=-0.05\n"
                              "water_time_s=0\nwater_backscatter_per_m=1e-8\n");
@@ -642,6 +666,7 @@ int main() {
         {"roughness surface model", roughness_surface_model},
         {"volume scattering", volume_scattering},
         {"uniform water backscatter", uniform_water_backscatter},
+        {"obstacle echo and shadow", obstacle_echo_and_shadow},
         {"water current advects scattering", water_current_advects_scattering},
         {"receiver specular geometry", receiver_specular_geometry},
         {"specular sampling and timing", specular_sampling_and_timing},

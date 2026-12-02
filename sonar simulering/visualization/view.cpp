@@ -176,6 +176,16 @@ void draw_world3d(const Model &model, RenderTexture2D target, Font font) {
              static_cast<float>(pool.width_m), Color{30, 49, 64, 255});
     DrawCubeWires(pool_center, static_cast<float>(pool.length_m), static_cast<float>(pool.depth_m),
                   static_cast<float>(pool.width_m), Color{110, 145, 168, 255});
+    if (model.config.obstacle_count > 0) {
+        const auto boxes = sonar::obstacle_boxes(pool);
+        for (unsigned index = 0; index < model.config.obstacle_count; ++index) {
+            const auto &box = boxes[index];
+            const auto size = point(box.max_m - box.min_m);
+            const auto box_center = point((box.min_m + box.max_m) * 0.5);
+            DrawCube(box_center, size.x, size.y, size.z, Color{70, 56, 84, 255});
+            DrawCubeWires(box_center, size.x, size.y, size.z, Color{218, 161, 228, 255});
+        }
+    }
     const Vector3 surface_center{pool_center.x, static_cast<float>(pool.depth_m), pool_center.z};
     DrawCubeWires(surface_center, static_cast<float>(pool.length_m), 0.001F,
                   static_cast<float>(pool.width_m), Color{49, 125, 153, 255});
@@ -340,6 +350,27 @@ void draw_world2d(Model &model, Font font, Rectangle world_area) {
         return Vector2{left + (value2d.x - static_cast<float>(xmin)) * scale,
                        bottom - (value2d.y - static_cast<float>(ymin)) * scale};
     };
+    if (model.config.obstacle_count > 0) {
+        const auto boxes = sonar::obstacle_boxes(pool);
+        for (unsigned index = 0; index < model.config.obstacle_count; ++index) {
+            const auto &box = boxes[index];
+            std::array<Vector2, 8> vertices;
+            for (unsigned i = 0; i < vertices.size(); ++i) {
+                vertices[i] =
+                    project({i & 1 ? box.max_m.x : box.min_m.x, i & 2 ? box.max_m.y : box.min_m.y,
+                             i & 4 ? box.max_m.z : box.min_m.z});
+            }
+            for (unsigned i = 0; i < vertices.size(); ++i) {
+                for (unsigned bit : {1U, 2U, 4U}) {
+                    if (!(i & bit)) {
+                        DrawLineEx(vertices[i], vertices[i | bit], 1.5F, ghost);
+                    }
+                }
+            }
+            const auto center = project((box.min_m + box.max_m) * 0.5);
+            label(font, std::to_string(index + 1), center.x, center.y, 16, ghost);
+        }
+    }
     if (model.route_playing && !side) {
         for (unsigned index = 0; index < Model::route_steps; index += 2) {
             DrawLineEx(project(model.route_waypoint(index)),
@@ -620,6 +651,11 @@ void configuration(Model &model, Vector2 mouse, Font font) {
                 "Use Raw / Volume to see backscatter and Coords to compare estimates.",
                 998, 700, 390, 17, muted);
     } else if (model.settings_tab == SettingsTab::Pool) {
+        const auto count = model.draft.obstacle_count;
+        const std::string obstacles = count == 0 ? "Boxes: off" : "Boxes: " + std::to_string(count);
+        if (button(font, obstacles.c_str(), {1232, 503, 160, 25}, mouse, count > 0)) {
+            model.draft.obstacle_count = (count + 3) % 9;
+        }
         struct Field {
             const char *name;
             double *value;

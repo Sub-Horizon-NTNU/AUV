@@ -3,8 +3,8 @@
 #include "sonar/io.hpp"
 
 #include <algorithm>
-#include <cmath>
 #include <chrono>
+#include <cmath>
 #include <exception>
 #include <limits>
 #include <stdexcept>
@@ -28,23 +28,23 @@ ScanSnapshot build_scan_snapshot(sonar::Config config, unsigned angle, FilterStr
     snapshot.config = std::move(config);
     snapshot.angle_grad = angle;
     snapshot.strength = strength;
-        auto result = sonar::simulate_ping(snapshot.config, angle);
-        std::array<std::vector<sonar::RangeBin>, 400> profiles;
-        double reference = 0;
-        for (unsigned heading = 0; heading < 400; ++heading) {
-            if (heading == angle) {
-                profiles[heading] = result.profile;
-            } else {
-                profiles[heading] = sonar::simulate_ping(snapshot.config, heading).profile;
-            }
-            for (const auto &bin : profiles[heading]) {
-                reference = std::max(reference, bin.direct_intensity + bin.multipath_intensity +
-                                                    bin.volume_intensity);
-            }
+    auto result = sonar::simulate_ping(snapshot.config, angle);
+    std::array<std::vector<sonar::RangeBin>, 400> profiles;
+    double reference = 0;
+    for (unsigned heading = 0; heading < 400; ++heading) {
+        if (heading == angle) {
+            profiles[heading] = result.profile;
+        } else {
+            profiles[heading] = sonar::simulate_ping(snapshot.config, heading).profile;
         }
-        auto fitted = fit_pool(profiles, snapshot.config.settings, strength);
-        auto cloud = sonar::volume_points(snapshot.config);
-        auto front = make_wavefront(snapshot.config, angle);
+        for (const auto &bin : profiles[heading]) {
+            reference = std::max(reference, bin.direct_intensity + bin.multipath_intensity +
+                                                bin.volume_intensity);
+        }
+    }
+    auto fitted = fit_pool(profiles, snapshot.config.settings, strength);
+    auto cloud = sonar::volume_points(snapshot.config);
+    auto front = make_wavefront(snapshot.config, angle);
 
     snapshot.ping = std::move(result);
     snapshot.profiles = std::move(profiles);
@@ -112,18 +112,27 @@ void Model::install_snapshot(ScanSnapshot snapshot, bool preserve_playback) {
         progress = saved_progress;
         playing = saved_playing;
     } else {
-        const unsigned center_ray = (config.settings.horizontal_rays / 2) * config.settings.vertical_rays + config.settings.vertical_rays / 2;
+        const unsigned center_ray =
+            (config.settings.horizontal_rays / 2) * config.settings.vertical_rays +
+            config.settings.vertical_rays / 2;
         for (std::size_t index = 0; index < ping.echoes.size(); ++index) {
             if (accepts(ping.echoes[index])) {
-                if (selected == ping.echoes.size()) { selected = index; }
-                if (ping.echoes[index].ray_id == center_ray && ping.echoes[index].is_multipath()) { selected = index; break; }
+                if (selected == ping.echoes.size()) {
+                    selected = index;
+                }
+                if (ping.echoes[index].ray_id == center_ray && ping.echoes[index].is_multipath()) {
+                    selected = index;
+                    break;
+                }
             }
         }
         restart_playback();
     }
     error = false;
-    status = preserve_playback ? "Route demo: stationary scans update asynchronously; intermediate waypoints may be skipped."
-                              : "400-angle stationary scan cached. Surface and particle models are uncalibrated approximations.";
+    status = preserve_playback ? "Route demo: stationary scans update asynchronously; intermediate "
+                                 "waypoints may be skipped."
+                               : "400-angle stationary scan cached. Surface and particle models "
+                                 "are uncalibrated approximations.";
 }
 
 bool Model::apply(const sonar::Config &candidate, unsigned angle) {
@@ -276,7 +285,9 @@ sonar::Vec3 Model::route_waypoint(unsigned index) const {
 }
 
 void Model::set_route_playing(bool enabled) {
-    if (!enabled || !route_playing) { invalidate_route_work(); }
+    if (!enabled || !route_playing) {
+        invalidate_route_work();
+    }
     if (enabled && !route_playing) {
         double nearest = std::numeric_limits<double>::infinity();
         for (unsigned index = 0; index < route_steps; ++index) {
@@ -300,7 +311,8 @@ bool Model::route_scan_pending() const {
 
 void Model::advance_route(double seconds) {
     if (route_playing) {
-        const double elapsed = route_elapsed_s + std::min(seconds, route_steps * route_step_seconds);
+        const double elapsed =
+            route_elapsed_s + std::min(seconds, route_steps * route_step_seconds);
         const auto steps = static_cast<unsigned>(elapsed / route_step_seconds);
         route_elapsed_s = std::fmod(elapsed, route_step_seconds);
         if (steps > 0) {
@@ -311,7 +323,8 @@ void Model::advance_route(double seconds) {
             pending_route = RouteRequest{next, ping.angle_grad, filter_strength, route_generation};
         }
     }
-    if (route_future.valid() && route_future.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+    if (route_future.valid() &&
+        route_future.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         try {
             auto completed = route_future.get();
             if (route_playing && route_job_generation == route_generation) {
@@ -482,9 +495,10 @@ double route_transport_energy(const sonar::Config &config, const sonar::Echo &ec
             if (!(mask & (1U << face))) {
                 continue;
             }
-            energy *= face == 4   ? config.pool.floor_reflection
-                      : face == 5 ? config.pool.surface_reflection
-                                  : config.pool.wall_reflection;
+            energy *= contact.obstacle_id ? sonar::obstacle_reflection
+                      : face == 4         ? config.pool.floor_reflection
+                      : face == 5         ? config.pool.surface_reflection
+                                          : config.pool.wall_reflection;
         }
     }
     return energy; // R-only contact proxy; does not replace calibrated scattering or receiver
@@ -664,6 +678,9 @@ std::string contacts(const sonar::Echo &echo) {
             result += " > ";
         }
         bool first = true;
+        if (echo.path[vertex].obstacle_id) {
+            result += "Box " + std::to_string(echo.path[vertex].obstacle_id) + ": ";
+        }
         for (unsigned face = 0; face < 6; ++face) {
             if ((echo.path[vertex].surface_mask & (1U << face)) != 0) {
                 if (!first) {

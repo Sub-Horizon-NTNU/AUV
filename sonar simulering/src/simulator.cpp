@@ -66,9 +66,10 @@ struct Hit {
     double distance_m{};
     std::uint8_t mask{};
     Surface primary{};
+    unsigned obstacle_id{};
 };
 
-Hit next_hit(Vec3 origin, Vec3 direction, const Pool &pool) {
+Hit pool_hit(Vec3 origin, Vec3 direction, const Pool &pool) {
     const std::array<double, 3> dimensions{pool.length_m, pool.width_m, pool.depth_m};
     std::array<double, 3> distances{};
     std::array<unsigned, 3> faces{};
@@ -105,6 +106,71 @@ Hit next_hit(Vec3 origin, Vec3 direction, const Pool &pool) {
     return result;
 }
 
+Hit obstacle_hit(Vec3 origin, Vec3 direction, const ObstacleBox &box, unsigned id) {
+    constexpr double eps = 1e-10;
+    double entry = -std::numeric_limits<double>::infinity();
+    double exit = std::numeric_limits<double>::infinity();
+    unsigned face = 0;
+    for (unsigned axis = 0; axis < 3; ++axis) {
+        const double speed = coordinate(direction, axis);
+        const double start = coordinate(origin, axis);
+        const double lo = coordinate(box.min_m, axis);
+        const double hi = coordinate(box.max_m, axis);
+        if (std::abs(speed) < 1e-14) {
+            if (start <= lo + eps || start >= hi - eps) {
+                return {{}, std::numeric_limits<double>::infinity()};
+            }
+            continue;
+        }
+        const double near = ((speed > 0 ? lo : hi) - start) / speed;
+        const double far = ((speed > 0 ? hi : lo) - start) / speed;
+        if (near > entry) {
+            entry = near;
+            face = 2 * axis + (speed < 0 ? 1U : 0U);
+        }
+        exit = std::min(exit, far);
+    }
+    if (entry < -eps || exit <= std::max(0.0, entry) + eps) {
+        return {{}, std::numeric_limits<double>::infinity()};
+    }
+    const double distance = std::max(0.0, entry);
+    return {origin + direction * distance, distance, static_cast<std::uint8_t>(1U << face),
+            static_cast<Surface>(face), id};
+}
+
+Hit next_hit(Vec3 origin, Vec3 direction, const Config &config) {
+    auto nearest = pool_hit(origin, direction, config.pool);
+    if (config.obstacle_count > 0) {
+        const auto boxes = obstacle_boxes(config.pool);
+        for (unsigned index = 0; index < config.obstacle_count; ++index) {
+            const auto hit = obstacle_hit(origin, direction, boxes[index], index + 1);
+            if (hit.distance_m < nearest.distance_m) {
+                nearest = hit;
+            }
+        }
+    }
+    return nearest;
+}
+
+bool obstacle_blocks(const Config &config, Vec3 start, Vec3 end) {
+    if (config.obstacle_count == 0) {
+        return false;
+    }
+    const auto delta = end - start;
+    const double distance = length(delta);
+    if (distance <= 1e-10) {
+        return false;
+    }
+    const auto direction = delta * (1 / distance);
+    const auto boxes = obstacle_boxes(config.pool);
+    for (unsigned index = 0; index < config.obstacle_count; ++index) {
+        if (obstacle_hit(start, direction, boxes[index], index + 1).distance_m < distance - 1e-9) {
+            return true;
+        }
+    }
+    return false;
+}
+
 double reflection_coefficient(Surface surface, const Pool &pool) {
     if (surface == Surface::Floor) {
         return pool.floor_reflection;
@@ -113,6 +179,10 @@ double reflection_coefficient(Surface surface, const Pool &pool) {
         return pool.surface_reflection;
     }
     return pool.wall_reflection;
+}
+
+double contact_reflection(const Config &config, const Hit &hit, Surface face) {
+    return hit.obstacle_id ? obstacle_reflection : reflection_coefficient(face, config.pool);
 }
 
 double fan_offset(unsigned index, unsigned count, double width_deg) {
@@ -157,16 +227,16 @@ void trace_ray(const Config &config, Vec3 direction, unsigned ray_id, double azi
     double specular_energy = 1.0;
 
     for (unsigned hit_index = 1; hit_index <= config.settings.max_outward_hits; ++hit_index) {
-        const Hit hit = next_hit(current, direction, config.pool);
+        const Hit hit = next_hit(current, direction, config);
         outward_distance += hit.distance_m;
         if (outward_distance > config.settings.max_range_m) {
             break;
         }
-        outward_path.push_back({hit.position_m, hit.mask});
+        outward_path.push_back({hit.position_m, hit.mask, false, hit.obstacle_id});
         const unsigned primary_axis = static_cast<unsigned>(hit.primary) / 2;
         const double incidence_cosine = std::abs(coordinate(direction, primary_axis));
         const auto response = surface_response(config.settings, incidence_cosine);
-        const double terminal_energy = reflection_coefficient(hit.primary, config.pool) *
+        const double terminal_energy = contact_reflection(config, hit, hit.primary) *
                                        (response.specular_return + response.diffuse_return);
         const double spreading_range = std::max(reference_range_m, outward_distance);
         // Two-way energy spreading (r_ref/r)^4, clipped inside the arbitrary 1 m reference.
@@ -204,7 +274,7 @@ void trace_ray(const Config &config, Vec3 direction, unsigned ray_id, double azi
             }
             const auto continuing =
                 surface_response(config.settings, std::abs(coordinate(direction, face / 2)));
-            specular_energy *= reflection_coefficient(static_cast<Surface>(face), config.pool) *
+            specular_energy *= contact_reflection(config, hit, static_cast<Surface>(face)) *
                                continuing.continuation;
             Vec3 normal{};
             if (face / 2 == 0) {
@@ -299,7 +369,7 @@ void receive_single_wall_specular(const Config &config, Ping &ping) {
         if (!receiver_beam(direction, config, ping.angle_grad)) {
             continue;
         }
-        const auto hit = next_hit(receiver, direction, config.pool);
+        const auto hit = next_hit(receiver, direction, config);
         const double total_m = 2 * hit.distance_m;
         if (total_m > 2 * config.settings.max_range_m) {
             continue;
@@ -310,12 +380,13 @@ void receive_single_wall_specular(const Config &config, Ping &ping) {
         const double cone_solid_angle = 2 * pi * ratio * ratio / (1 + std::sqrt(1 - ratio * ratio));
         const double fraction = std::min(1.0, cone_solid_angle / fan_solid_angle);
         const double survival =
-            reflection_coefficient(hit.primary, config.pool) * coherent_share(config.settings, 1);
+            contact_reflection(config, hit, hit.primary) * coherent_share(config.settings, 1);
         const auto angles = local_angles(direction, config.pose);
-        receive_path(config, ping, {{receiver, 0}, {hit.position_m, hit.mask}, {receiver, 0}},
-                     first_ray_id + face, angles.first, angles.second, 1, 1, hit.distance_m,
-                     hit.distance_m, specular_energy(config, fraction, survival, total_m),
-                     ReturnKind::SpecularReceiver);
+        receive_path(
+            config, ping,
+            {{receiver, 0}, {hit.position_m, hit.mask, false, hit.obstacle_id}, {receiver, 0}},
+            first_ray_id + face, angles.first, angles.second, 1, 1, hit.distance_m, hit.distance_m,
+            specular_energy(config, fraction, survival, total_m), ReturnKind::SpecularReceiver);
     }
 }
 
@@ -365,7 +436,7 @@ void diffuse_connections(const Config &config, unsigned angle_grad, const Hit &h
         config.settings.surface_model == SurfaceModel::Legacy
             ? config.settings.backscatter_fraction
             : (1 - coherent_share(config.settings, mu_in)) * config.settings.backscatter_fraction;
-    const double diffuse = reflection_coefficient(hit.primary, config.pool) * share * mu_in;
+    const double diffuse = contact_reflection(config, hit, hit.primary) * share * mu_in;
     if (diffuse == 0 || survival == 0) {
         return;
     }
@@ -379,11 +450,12 @@ void diffuse_connections(const Config &config, unsigned angle_grad, const Hit &h
         const Vec3 first_target = reflected ? contact : receiver;
         const auto first_delta = first_target - hit.position_m;
         const double first_length = length(first_delta);
-        if (first_length <= 1e-10) {
+        if (first_length <= 1e-10 || obstacle_blocks(config, hit.position_m, first_target) ||
+            (reflected && obstacle_blocks(config, contact, receiver))) {
             return;
         }
         const Vec3 departure = first_delta * (1 / first_length);
-        const double mu_out = -dot(departure, normal);
+        const double mu_out = (hit.obstacle_id ? 1 : -1) * dot(departure, normal);
         const auto arrival_source = reflected ? contact : hit.position_m;
         if (mu_out <= 0 || !receiver_beam(arrival_source - receiver, config, angle_grad)) {
             return;
@@ -415,7 +487,7 @@ void diffuse_connections(const Config &config, unsigned angle_grad, const Hit &h
     connect(false, 0);
     if (config.settings.return_reflections) {
         for (unsigned face = 0; face < 6; ++face) {
-            if (!(hit.mask & (1U << face))) {
+            if (hit.obstacle_id || !(hit.mask & (1U << face))) {
                 connect(true, face);
             }
         }
@@ -430,7 +502,7 @@ void trace_receiver_ray(const Config &config, Vec3 direction, unsigned ray_id, d
     double survival = 1;
     unsigned hits = 0;
     while (hits <= config.settings.max_outward_hits && traveled < 2 * config.settings.max_range_m) {
-        const auto hit = next_hit(current, direction, config.pool);
+        const auto hit = next_hit(current, direction, config);
         const double available =
             std::min(hit.distance_m, 2 * config.settings.max_range_m - traveled);
         if (hits > 1) {
@@ -457,13 +529,13 @@ void trace_receiver_ray(const Config &config, Vec3 direction, unsigned ray_id, d
         }
         traveled += hit.distance_m;
         ++hits;
-        path.push_back({hit.position_m, hit.mask});
+        path.push_back({hit.position_m, hit.mask, false, hit.obstacle_id});
         diffuse_connections(config, ping.angle_grad, hit, direction, path, ray_id, azimuth_deg,
                             elevation_deg, traveled, survival, ray_weight, ping);
         for (unsigned face = 0; face < 6; ++face) {
             if (hit.mask & (1U << face)) {
                 const auto normal = face_normal(face);
-                survival *= reflection_coefficient(static_cast<Surface>(face), config.pool) *
+                survival *= contact_reflection(config, hit, static_cast<Surface>(face)) *
                             coherent_share(config.settings, std::abs(dot(direction, normal)));
                 direction = reflect(direction, normal);
             }
@@ -487,7 +559,8 @@ void scatter_volume(const Config &config, unsigned angle_grad, Ping &ping) {
     for (std::size_t index = 0; index < points.size(); ++index) {
         const auto delta = points[index] - config.pose.position_m;
         const double range = length(delta);
-        if (range < minimum_range_m || range >= config.settings.max_range_m) {
+        if (range < minimum_range_m || range >= config.settings.max_range_m ||
+            obstacle_blocks(config, config.pose.position_m, points[index])) {
             continue;
         }
         const Vec3 local{dot(delta, basis_x), dot(delta, basis_y), dot(delta, basis_z)};
@@ -619,6 +692,18 @@ const char *return_kind_name(ReturnKind kind) {
     return "unknown";
 }
 
+std::array<ObstacleBox, 6> obstacle_boxes(const Pool &pool) {
+    const auto box = [&](Vec3 lo, Vec3 hi) {
+        const auto scale = [&](Vec3 p) {
+            return Vec3{p.x * pool.length_m, p.y * pool.width_m, p.z * pool.depth_m};
+        };
+        return ObstacleBox{scale(lo), scale(hi)};
+    };
+    return {box({.30, .44, .12}, {.37, .56, .82}), box({.57, .62, .20}, {.65, .72, .72}),
+            box({.66, .29, .10}, {.73, .39, .93}), box({.40, .63, .16}, {.46, .73, .67}),
+            box({.49, .24, .23}, {.56, .34, .88}), box({.37, .26, .15}, {.44, .36, .75})};
+}
+
 void validate(const Config &config) {
     require_range(config.pool.length_m, 0.01, 10000.0, "pool_length_m");
     require_range(config.pool.width_m, 0.01, 10000.0, "pool_width_m");
@@ -668,6 +753,26 @@ void validate(const Config &config) {
         throw std::invalid_argument("unsupported return_model");
     }
     require_range(config.settings.receiver_radius_m, 0.0001, 0.5, "receiver_radius_m");
+    if (config.obstacle_count != 0 && config.obstacle_count != 3 && config.obstacle_count != 6) {
+        throw std::invalid_argument("obstacle_count must be 0, 3 or 6");
+    }
+    if (config.obstacle_count > 0) {
+        const auto position = config.pose.position_m;
+        const auto boxes = obstacle_boxes(config.pool);
+        for (unsigned index = 0; index < config.obstacle_count; ++index) {
+            const auto &box = boxes[index];
+            const Vec3 nearest{std::clamp(position.x, box.min_m.x, box.max_m.x),
+                               std::clamp(position.y, box.min_m.y, box.max_m.y),
+                               std::clamp(position.z, box.min_m.z, box.max_m.z)};
+            const double aperture = config.settings.return_model == ReturnModel::ReceiverPaths
+                                        ? config.settings.receiver_radius_m
+                                        : 0;
+            if (length(position - nearest) <= aperture) {
+                throw std::invalid_argument(
+                    "sonar and receiver aperture must clear the obstacle boxes");
+            }
+        }
+    }
     require_count(config.settings.return_reflections, 0, 1, "return_reflections");
     if (config.settings.return_model == ReturnModel::ReceiverPaths) {
         const auto position = config.pose.position_m;
@@ -730,7 +835,7 @@ Ping simulate_ping(const Config &config, unsigned angle_grad) {
             const double weight = std::cos(elevation) / total_weight;
             if (!water_width.empty()) {
                 const double wall_range =
-                    next_hit(config.pose.position_m, direction, config.pool).distance_m;
+                    next_hit(config.pose.position_m, direction, config).distance_m;
                 for (std::size_t bin = 0; bin < water_width.size(); ++bin) {
                     const double begin = static_cast<double>(bin) * bin_width;
                     if (begin >= wall_range) {

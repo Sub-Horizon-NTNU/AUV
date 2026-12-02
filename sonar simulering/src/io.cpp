@@ -92,6 +92,7 @@ Config read_config(std::istream &input) {
         {"receiver_radius_m", &config.settings.receiver_radius_m},
     };
     const std::map<std::string, unsigned *> counts{
+        {"obstacle_count", &config.obstacle_count},
         {"horizontal_rays", &config.settings.horizontal_rays},
         {"vertical_rays", &config.settings.vertical_rays},
         {"max_outward_hits", &config.settings.max_outward_hits},
@@ -219,9 +220,13 @@ void write_csv(const Config &config, unsigned angle_grad, bool full_scan,
                 paths << ping_id << ',' << echo_id << ',' << vertex_id << ',' << vertex.position_m.x
                       << ',' << vertex.position_m.y << ',' << vertex.position_m.z << ','
                       << static_cast<unsigned>(vertex.surface_mask) << ','
-                      << (vertex.volume_scatter ? "particle" : surface_labels(vertex.surface_mask))
+                      << (vertex.volume_scatter ? "particle"
+                          : vertex.obstacle_id ? "box-" + std::to_string(vertex.obstacle_id) + ":" +
+                                                     surface_labels(vertex.surface_mask)
+                                               : surface_labels(vertex.surface_mask))
                       << ','
                       << (vertex.volume_scatter ? "volume"
+                          : vertex.obstacle_id  ? "obstacle"
                           : vertex.surface_mask ? "surface"
                                                 : "sonar")
                       << '\n';

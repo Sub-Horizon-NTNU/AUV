@@ -9,6 +9,13 @@ The example uses **geometrically received paths**: sampled specular returns and 
 See the [pool estimation benchmark](docs/benchmarks/README.md) for results from
 expected pool conditions and deliberate stress scenarios, plus reproduction commands.
 
+In the viewer, **Settings → Pool → Boxes** cycles between off, three and six submerged,
+solid boxes. Apply the draft to recompute the scan. Set `obstacle_count` to 0, 3 or 6
+for the same presets in a configuration file. Box faces return echoes and
+occlude paths through them. Their preset dimensions scale with the pool, and
+their reflection coefficient is illustrative. Use **Ray paths** to inspect
+these contacts. The separate geometric **Wavefront** display still uses the pool walls.
+
 ### VS Code on Windows
 
 Open [Sonar.code-workspace](../Sonar.code-workspace) from the repository root. The prepared machine already has VS Code, the recommended Microsoft C/C++ and CMake Tools extensions, and the required compiler/debugger tools. If prompted about Workspace Trust, trust the workspace only if the project is trusted.

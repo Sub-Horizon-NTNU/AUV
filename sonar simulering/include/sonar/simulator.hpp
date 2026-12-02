@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -32,6 +34,14 @@ struct Pool {
     double floor_reflection{0.7};
     double surface_reflection{0.95};
 };
+
+struct ObstacleBox {
+    Vec3 min_m;
+    Vec3 max_m;
+};
+
+inline constexpr double obstacle_reflection = 0.65;
+std::array<ObstacleBox, 6> obstacle_boxes(const Pool &pool);
 
 struct Pose {
     // Right-handed pool frame: x/y horizontal, z up; floor z=0, surface z=depth_m.
@@ -99,6 +109,7 @@ struct Config {
     Pool pool;
     Pose pose;
     Settings settings;
+    unsigned obstacle_count{}; // Presets: 0, 3 or 6 submerged boxes.
 };
 
 inline constexpr double horizontal_beam_width_deg = 2.0;
@@ -112,7 +123,8 @@ struct PathVertex {
     Vec3 position_m;
     // Bit i marks Surface i. Zero marks the transmitter/receiver; ties mark all hit planes.
     std::uint8_t surface_mask{};
-    bool volume_scatter{}; // With mask zero, distinguishes a particle from the sonar endpoints.
+    bool volume_scatter{};  // With mask zero, distinguishes a particle from the sonar endpoints.
+    unsigned obstacle_id{}; // 0 for pool faces, otherwise one-based preset box index.
 };
 
 struct Echo {

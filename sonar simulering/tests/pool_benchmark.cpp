@@ -97,13 +97,37 @@ void run_normal_cases(const sonar::Config &base) {
     });
 }
 
+void run_obstacle_cases(sonar::Config config, unsigned count) {
+    config.pose.position_m = {25, 12.5, 1.5};
+    config.pose.yaw_deg = 0;
+    config.obstacle_count = 0;
+    run_case("centre_clear", config, true);
+    config.obstacle_count = count;
+    run_case(count == 3 ? "centre_three_boxes" : "centre_six_boxes", config, true);
+    config.pose.position_m = {10, 12.5, 1.5};
+    config.pose.yaw_deg = 17;
+    config.obstacle_count = 0;
+    run_case("behind_box_clear", config, true);
+    config.obstacle_count = count;
+    run_case(count == 3 ? "behind_box_three_boxes" : "behind_box_six_boxes", config, true);
+    config.pose.position_m = {2, 2, 1.5};
+    config.pose.yaw_deg = 37;
+    config.obstacle_count = 0;
+    run_case("corner_clear", config, true);
+    config.obstacle_count = count;
+    run_case(count == 3 ? "corner_three_boxes" : "corner_six_boxes", config, true);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
     try {
         const bool normal = argc == 3 && std::string_view(argv[2]) == "--balanced-normal";
-        if (argc != 2 && !normal) {
-            std::cerr << "Usage: sonar_pool_benchmark examples/pool.cfg [--balanced-normal]\n";
+        const bool obstacles = argc == 3 && std::string_view(argv[2]) == "--balanced-obstacles";
+        const bool six_boxes = argc == 3 && std::string_view(argv[2]) == "--balanced-six-obstacles";
+        if (argc != 2 && !normal && !obstacles && !six_boxes) {
+            std::cerr << "Usage: sonar_pool_benchmark examples/pool.cfg "
+                         "[--balanced-normal|--balanced-obstacles|--balanced-six-obstacles]\n";
             return 1;
         }
         auto base = sonar::read_config(argv[1]);
@@ -120,6 +144,10 @@ int main(int argc, char **argv) {
                "estimated_center_y_m,error_m\n";
         if (normal) {
             run_normal_cases(base);
+            return 0;
+        }
+        if (obstacles || six_boxes) {
+            run_obstacle_cases(base, six_boxes ? 6U : 3U);
             return 0;
         }
         run_case("center", base);
