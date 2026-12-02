@@ -126,7 +126,7 @@ With the viewer enabled, CTest runs seven entries, including viewer-state and ge
 
 Estimated-pool `Relaxed`, `Balanced` (default) and `Strict` change evidence thresholds and mask width on cached scans, leaving acquisition and gain unchanged. Candidate ranking tolerates small gaps/disjoint support runs; it still retains substantial multipath at the same range and is not equivalent to multipath classification. `Coords` compares TX displacement from the pool centre in inferred wall-aligned axes chosen closest to local XY. Opposing wall pairs are required; unavailable axes show `?`. Truth is projected separately for comparison. This is not an absolute room position or persistent map.
 
-`Play route` in the transport controls visits 48 fixed-depth ellipse points at 0.5 s intervals, recomputing stationary 400-angle scan snapshots. Manual Move stops the route. It is a pose demonstration, not continuous vehicle dynamics. Revision `150c7a2` passed 7/7 CTest in optimized `build-playback-opt`; a 1000×700 screenshot was inspected. Fixture offsets above and historical results do not establish field accuracy or complete GUI input coverage.
+`Play route` requests stationary 400-angle snapshots at 120 fixed-depth ellipse waypoints, one every 0.2 s. A CPU worker computes one snapshot at a time. If it falls behind, the next request uses the latest waypoint. Pause and manual Move discard pending results. The route demonstrates successive poses; each snapshot describes one fixed pose. Merge `cf95e33` passed 7/7 CTest in the optimized Windows `build-vscode` build and rendered a 1000×700 route smoke test. The fixture offsets above apply only to their recorded revision and simulated scenes.
 
 ## Configuration and coordinates
 

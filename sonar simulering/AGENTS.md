@@ -132,4 +132,7 @@ or when existing coverage misses a concrete regression risk.
 - Current estimate/coords/route revision 150c7a2: optimized build-playback-opt 7/7
   CTest and 1000×700 screenshot check. Filter strength changes cached inference/masks,
   not gain or physics. Coordinates are paired-wall centre displacement, not a global map.
-  Route is 48 stationary ellipse snapshots at 0.5 s intervals; manual Move stops it.
+  That revision used 48 stationary ellipse snapshots at 0.5 s intervals.
+- In the current route demo, the CPU worker prepares a stationary scan at most once
+  per in-flight job. The route requests 120 ellipse waypoints at 0.2 s intervals.
+  Pause and manual Move invalidate pending results. The render thread owns GPU uploads.
