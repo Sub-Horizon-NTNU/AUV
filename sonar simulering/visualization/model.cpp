@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <exception>
 #include <limits>
 #include <stdexcept>
@@ -21,6 +22,38 @@ PoolEstimate fit_pool(const ScanProfiles &profiles, const sonar::Settings &setti
 }
 
 } // namespace
+
+ScanSnapshot build_scan_snapshot(sonar::Config config, unsigned angle, FilterStrength strength) {
+    ScanSnapshot snapshot;
+    snapshot.config = std::move(config);
+    snapshot.angle_grad = angle;
+    snapshot.strength = strength;
+        auto result = sonar::simulate_ping(snapshot.config, angle);
+        std::array<std::vector<sonar::RangeBin>, 400> profiles;
+        double reference = 0;
+        for (unsigned heading = 0; heading < 400; ++heading) {
+            if (heading == angle) {
+                profiles[heading] = result.profile;
+            } else {
+                profiles[heading] = sonar::simulate_ping(snapshot.config, heading).profile;
+            }
+            for (const auto &bin : profiles[heading]) {
+                reference = std::max(reference, bin.direct_intensity + bin.multipath_intensity +
+                                                    bin.volume_intensity);
+            }
+        }
+        auto fitted = fit_pool(profiles, snapshot.config.settings, strength);
+        auto cloud = sonar::volume_points(snapshot.config);
+        auto front = make_wavefront(snapshot.config, angle);
+
+    snapshot.ping = std::move(result);
+    snapshot.profiles = std::move(profiles);
+    snapshot.reference = reference;
+    snapshot.estimate = std::move(fitted);
+    snapshot.particles = std::move(cloud);
+    snapshot.wavefront = std::move(front);
+    return snapshot;
+}
 
 void Model::orbit_camera(float yaw_delta_deg, float pitch_delta_deg) {
     orbit_deg = std::fmod(orbit_deg + yaw_delta_deg, 360.0F);
@@ -45,58 +78,58 @@ Model::Model(std::filesystem::path path) : config_path(std::move(path)) {
     apply(config, 0);
 }
 
-bool Model::apply(const sonar::Config &candidate, unsigned angle) {
-    try {
-        auto result = sonar::simulate_ping(candidate, angle);
-        std::array<std::vector<sonar::RangeBin>, 400> profiles;
-        double reference = 0;
-        for (unsigned heading = 0; heading < 400; ++heading) {
-            if (heading == angle) {
-                profiles[heading] = result.profile;
-            } else {
-                profiles[heading] = sonar::simulate_ping(candidate, heading).profile;
-            }
-            for (const auto &bin : profiles[heading]) {
-                reference = std::max(reference, bin.direct_intensity + bin.multipath_intensity +
-                                                    bin.volume_intensity);
-            }
-        }
-        auto fitted = fit_pool(profiles, candidate.settings, filter_strength);
-        auto cloud = sonar::volume_points(candidate);
-        auto front = make_wavefront(candidate, angle);
-        config = candidate;
-        draft = candidate;
-        ping = std::move(result);
-        scan = std::move(profiles);
-        scan_reference = reference;
-        particles = std::move(cloud);
-        wavefront = std::move(front);
-        ++scan_revision;
-        estimate = std::move(fitted);
-        ++estimate_revision;
-        selected = 0;
-        const unsigned center_ray =
-            (config.settings.horizontal_rays / 2) * config.settings.vertical_rays +
-            config.settings.vertical_rays / 2;
+void Model::invalidate_route_work() {
+    ++route_generation;
+    pending_route.reset();
+}
+
+void Model::install_snapshot(ScanSnapshot snapshot, bool preserve_playback) {
+    const double saved_progress = progress;
+    const bool saved_playing = playing;
+    const auto *previous = echo();
+    const double previous_range = previous ? previous->apparent_range_m : 0;
+    auto next_draft = preserve_playback ? draft : snapshot.config;
+    next_draft.pose.position_m = snapshot.config.pose.position_m;
+    // A rotating head does not invalidate a stationary 400-angle scan. Refresh only
+    // this small per-heading result if the head moved while the worker was busy.
+    if (preserve_playback && snapshot.angle_grad != ping.angle_grad) {
+        snapshot.ping = sonar::simulate_ping(snapshot.config, ping.angle_grad);
+        snapshot.wavefront = make_wavefront(snapshot.config, ping.angle_grad);
+    }
+    config = snapshot.config;
+    draft = next_draft;
+    ping = std::move(snapshot.ping);
+    scan = std::move(snapshot.profiles);
+    scan_reference = snapshot.reference;
+    particles = std::move(snapshot.particles);
+    wavefront = std::move(snapshot.wavefront);
+    estimate = std::move(snapshot.estimate);
+    ++scan_revision;
+    ++estimate_revision;
+    selected = ping.echoes.size();
+    if (preserve_playback) {
+        select_range(previous_range);
+        progress = saved_progress;
+        playing = saved_playing;
+    } else {
+        const unsigned center_ray = (config.settings.horizontal_rays / 2) * config.settings.vertical_rays + config.settings.vertical_rays / 2;
         for (std::size_t index = 0; index < ping.echoes.size(); ++index) {
-            if (ping.echoes[index].ray_id == center_ray && ping.echoes[index].is_multipath()) {
-                selected = index;
-                break;
-            }
-        }
-        if (!ping.echoes.empty() && !accepts(ping.echoes[selected])) {
-            selected = ping.echoes.size();
-            for (std::size_t index = 0; index < ping.echoes.size(); ++index) {
-                if (accepts(ping.echoes[index])) {
-                    selected = index;
-                    break;
-                }
+            if (accepts(ping.echoes[index])) {
+                if (selected == ping.echoes.size()) { selected = index; }
+                if (ping.echoes[index].ray_id == center_ray && ping.echoes[index].is_multipath()) { selected = index; break; }
             }
         }
         restart_playback();
-        error = false;
-        status = "400-angle stationary scan cached. Surface and particle models are uncalibrated "
-                 "approximations.";
+    }
+    error = false;
+    status = preserve_playback ? "Route demo: stationary scans update asynchronously; intermediate waypoints may be skipped."
+                              : "400-angle stationary scan cached. Surface and particle models are uncalibrated approximations.";
+}
+
+bool Model::apply(const sonar::Config &candidate, unsigned angle) {
+    set_route_playing(false);
+    try {
+        install_snapshot(build_scan_snapshot(candidate, angle, filter_strength), false);
         return true;
     } catch (const std::exception &failure) {
         error = true;
@@ -223,6 +256,7 @@ void Model::set_estimated_pool(bool enabled) {
 
 void Model::set_filter_strength(FilterStrength strength) {
     if (strength != filter_strength) {
+        invalidate_route_work();
         estimate = fit_pool(scan, config.settings, strength);
         filter_strength = strength;
         ++estimate_revision;
@@ -242,6 +276,7 @@ sonar::Vec3 Model::route_waypoint(unsigned index) const {
 }
 
 void Model::set_route_playing(bool enabled) {
+    if (!enabled || !route_playing) { invalidate_route_work(); }
     if (enabled && !route_playing) {
         double nearest = std::numeric_limits<double>::infinity();
         for (unsigned index = 0; index < route_steps; ++index) {
@@ -259,33 +294,52 @@ void Model::set_route_playing(bool enabled) {
     route_playing = enabled;
 }
 
+bool Model::route_scan_pending() const {
+    return route_future.valid() || pending_route.has_value();
+}
+
 void Model::advance_route(double seconds) {
-    if (!route_playing) {
-        return;
+    if (route_playing) {
+        const double elapsed = route_elapsed_s + std::min(seconds, route_steps * route_step_seconds);
+        const auto steps = static_cast<unsigned>(elapsed / route_step_seconds);
+        route_elapsed_s = std::fmod(elapsed, route_step_seconds);
+        if (steps > 0) {
+            auto next = config;
+            next.pose.position_m = route_waypoint(route_index + steps - 1);
+            route_index = (route_index + steps) % route_steps;
+            // Replace a queued request instead of building a backlog during slow scans.
+            pending_route = RouteRequest{next, ping.angle_grad, filter_strength, route_generation};
+        }
     }
-    constexpr double step_s = 0.5;
-    const double elapsed = route_elapsed_s + std::min(seconds, route_steps * step_s);
-    const auto steps = static_cast<unsigned>(elapsed / step_s);
-    route_elapsed_s = std::fmod(elapsed, step_s);
-    if (steps == 0) {
-        return;
+    if (route_future.valid() && route_future.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        try {
+            auto completed = route_future.get();
+            if (route_playing && route_job_generation == route_generation) {
+                install_snapshot(std::move(completed), true);
+            }
+        } catch (const std::exception &failure) {
+            if (route_playing && route_job_generation == route_generation) {
+                set_route_playing(false);
+                error = true;
+                status = std::string("Route scan failed: ") + failure.what();
+            }
+        }
     }
-    auto next = config;
-    // A scan describes one pose. Use the most recent waypoint after a frame stall.
-    next.pose.position_m = route_waypoint(route_index + steps - 1);
-    const auto saved_draft = draft;
-    const double saved_progress = progress;
-    const bool saved_playing = playing;
-    if (!apply(next, ping.angle_grad)) {
-        set_route_playing(false);
-        return;
+    if (route_playing && !route_future.valid() && pending_route) {
+        const auto request = std::move(*pending_route);
+        pending_route.reset();
+        route_job_generation = request.generation;
+        try {
+            // Copied inputs only: no Model pointer, references or graphics in the worker.
+            route_future = std::async(std::launch::async, [request] {
+                return build_scan_snapshot(request.config, request.angle_grad, request.strength);
+            });
+        } catch (const std::exception &failure) {
+            set_route_playing(false);
+            error = true;
+            status = std::string("Could not start route scan: ") + failure.what();
+        }
     }
-    draft = saved_draft;
-    draft.pose.position_m = next.pose.position_m;
-    progress = saved_progress;
-    playing = saved_playing;
-    route_index = (route_index + steps) % route_steps;
-    status = "Route demo: each scan is calculated at one waypoint.";
 }
 
 double Model::image_energy(unsigned heading, std::size_t bin) const {

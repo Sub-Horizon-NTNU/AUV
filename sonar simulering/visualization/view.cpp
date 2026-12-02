@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <string>
 
@@ -19,6 +20,15 @@ constexpr Color amber{255, 192, 87, 255};
 constexpr Color ghost{216, 147, 255, 255};
 constexpr Color green{129, 228, 149, 255};
 constexpr Rectangle sonar_image_area{566, 172, 316, 316};
+
+Box drawer_area(const Model &model, const Layout &layout) {
+    if (model.display_open) {
+        return {layout.ray_panel.x, layout.ray_panel.y,
+                std::min(layout.configuration.width, layout.ray_panel.width),
+                layout.configuration.height};
+    }
+    return layout.configuration;
+}
 
 std::string number(double value, int precision = 2) {
     std::ostringstream stream;
@@ -458,8 +468,8 @@ void draw_world2d(Model &model, Font font, Rectangle world_area) {
         if (model.position_dragging || hovered) {
             SetMouseCursor(MOUSE_CURSOR_POINTING_HAND);
         }
-        const bool overlays =
-            model.help_open || model.settings_open || model.details_open || model.playback_open;
+        const bool overlays = model.help_open || model.settings_open || model.details_open ||
+                              model.playback_open || model.display_open;
         if (!overlays && hovered && CheckCollisionPointRec(mouse, world_area) &&
             IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
             model.position_dragging = true;
@@ -820,20 +830,6 @@ void sonar_panel(Model &model, Texture2D texture, Vector2 mouse, Font font) {
         IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
         model.select_image((center.y - mouse.y) / radius, (center.x - mouse.x) / radius);
     }
-    if (button(font, "-", {505, 494, 26, 22}, mouse)) {
-        model.gain_db = std::max(-40.0, model.gain_db - 5);
-    }
-    label(font, "Gain " + number(model.gain_db, 0) + " dB", 538, 498, 14, muted);
-    if (button(font, "+", {630, 494, 26, 22}, mouse)) {
-        model.gain_db = std::min(60.0, model.gain_db + 5);
-    }
-    if (button(font, "-", {689, 494, 26, 22}, mouse)) {
-        model.dynamic_range_db = std::max(20.0, model.dynamic_range_db - 10);
-    }
-    label(font, "Span " + number(model.dynamic_range_db, 0) + " dB", 722, 498, 14, muted);
-    if (button(font, "+", {918, 494, 26, 22}, mouse)) {
-        model.dynamic_range_db = std::min(120.0, model.dynamic_range_db + 10);
-    }
 }
 
 } // namespace
@@ -850,42 +846,67 @@ void render_sonar(const Model &model, SonarTexture &image, int requested_size) {
         image.gain_db == model.gain_db && image.dynamic_range_db == model.dynamic_range_db) {
         return;
     }
-    Image pixels = GenImageColor(size, size, background);
-    auto *colors = static_cast<Color *>(pixels.data);
-    for (int y = 0; y < size; ++y) {
-        for (int x = 0; x < size; ++x) {
-            const double forward = (size / 2.0 - y - 0.5) / (size / 2.0);
-            const double lateral = (size / 2.0 - x - 0.5) / (size / 2.0);
-            const double radius = std::hypot(forward, lateral);
-            if (radius >= 1) {
-                continue;
+    const std::size_t bin_count = model.scan.front().size();
+    constexpr auto outside = std::numeric_limits<std::uint32_t>::max();
+    const bool resized = image.texture.id == 0 || image.texture.width != size;
+    if (resized || image.mapped_bins != bin_count) {
+        const auto pixel_count = static_cast<std::size_t>(size) * static_cast<std::size_t>(size);
+        image.sample_map.assign(pixel_count, outside);
+        image.pixels.assign(pixel_count, background);
+        image.mapped_bins = bin_count;
+        const double half = size / 2.0;
+        for (int y = 0; y < size; ++y) {
+            for (int x = 0; x < size; ++x) {
+                const double forward = (half - y - 0.5) / half;
+                const double lateral = (half - x - 0.5) / half;
+                const double radius = std::hypot(forward, lateral);
+                if (radius >= 1 || bin_count == 0) {
+                    continue;
+                }
+                double angle = std::atan2(lateral, forward) * 180 / 3.14159265358979323846;
+                if (angle < 0) {
+                    angle += 360;
+                }
+                const auto heading = static_cast<unsigned>(std::lround(angle / 0.9)) % 400;
+                const auto bin = static_cast<std::size_t>(radius * static_cast<double>(bin_count));
+                image.sample_map[static_cast<std::size_t>(y * size + x)] =
+                    static_cast<std::uint32_t>(heading * bin_count + bin);
             }
-            double angle = std::atan2(lateral, forward) * 180 / 3.14159265358979323846;
-            if (angle < 0) {
-                angle += 360;
-            }
-            const auto heading = static_cast<unsigned>(std::lround(angle / 0.9)) % 400;
-            const auto &bins = model.scan[heading];
-            const int index = static_cast<int>(radius * static_cast<double>(bins.size()));
-            const int footprint = std::max(1, static_cast<int>(bins.size()) / (size / 2));
-            double energy = 0;
-            // Max resampling preserves thin range returns on the lower-resolution display.
-            for (int bin = std::max(0, index - footprint);
-                 bin <= std::min(static_cast<int>(bins.size()) - 1, index + footprint); ++bin) {
-                energy =
-                    std::max(energy, model.image_energy(heading, static_cast<std::size_t>(bin)));
-            }
-            const auto brightness = static_cast<unsigned char>(255 * model.display_level(energy));
-            colors[y * size + x] = {static_cast<unsigned char>(brightness / 3), brightness,
-                                    static_cast<unsigned char>(brightness * 0.9), 255};
         }
     }
-    if (image.texture.id) {
-        UnloadTexture(image.texture);
+
+    // Convert each bin once; nearest-range maximum commutes with monotonic display scaling.
+    std::vector<unsigned char> levels(400 * bin_count);
+    for (unsigned heading = 0; heading < model.scan.size(); ++heading) {
+        for (std::size_t bin = 0; bin < bin_count; ++bin) {
+            levels[heading * bin_count + bin] = static_cast<unsigned char>(
+                255 * model.display_level(model.image_energy(heading, bin)));
+        }
     }
-    image.texture = LoadTextureFromImage(pixels);
-    UnloadImage(pixels);
-    SetTextureFilter(image.texture, TEXTURE_FILTER_BILINEAR);
+    const auto footprint = std::max<std::size_t>(1, bin_count / static_cast<std::size_t>(size / 2));
+    for (std::size_t pixel = 0; pixel < image.sample_map.size(); ++pixel) {
+        const auto sample = image.sample_map[pixel];
+        if (sample == outside) {
+            continue;
+        }
+        const auto bin = sample % bin_count;
+        const auto base = sample - bin;
+        const auto first = base + (bin < footprint ? 0 : bin - footprint);
+        const auto last = base + std::min(bin_count - 1, bin + footprint);
+        const auto brightness = *std::max_element(levels.data() + first, levels.data() + last + 1);
+        image.pixels[pixel] = {static_cast<unsigned char>(brightness / 3), brightness,
+                               static_cast<unsigned char>(brightness * 0.9), 255};
+    }
+    if (resized) {
+        if (image.texture.id) {
+            UnloadTexture(image.texture);
+        }
+        image.texture = LoadTextureFromImage(
+            {image.pixels.data(), size, size, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8});
+        SetTextureFilter(image.texture, TEXTURE_FILTER_BILINEAR);
+    } else {
+        UpdateTexture(image.texture, image.pixels.data());
+    }
     image.revision = model.scan_revision;
     image.estimate_revision = model.estimate_revision;
     image.channel = model.channel;
@@ -895,10 +916,10 @@ void render_sonar(const Model &model, SonarTexture &image, int requested_size) {
 }
 
 void update_camera_input(Model &model, const Layout &layout, CameraInput &input, Vector2 mouse) {
+    const auto drawer = drawer_area(model, layout);
     const bool over_drawer =
-        (model.settings_open || model.details_open || model.playback_open) &&
-        CheckCollisionPointRec(mouse, {layout.configuration.x, layout.configuration.y,
-                                       layout.configuration.width, layout.configuration.height});
+        (model.settings_open || model.details_open || model.playback_open || model.display_open) &&
+        CheckCollisionPointRec(mouse, {drawer.x, drawer.y, drawer.width, drawer.height});
     if (model.help_open || model.projection != Projection::Perspective) {
         input.dragging = false;
         model.camera_dragging = false;
@@ -947,7 +968,7 @@ void draw_interface(Model &model, RenderTexture2D world, Texture2D sonar_image, 
     text_at("PING360 / FOLLOW THE SOUND", layout.header.x, layout.header.y, 25);
     text_at("Compare physical paths with apparent sonar returns", layout.header.x,
             layout.header.y + 31 * s, 15, muted);
-    float header_x = layout.header.x + layout.header.width - 380 * s;
+    float header_x = layout.header.x + layout.header.width - 474 * s;
     if (button(font, "Profile", {header_x, layout.header.y, 85 * s, h}, active_mouse,
                model.profile_open)) {
         model.profile_open = !model.profile_open;
@@ -958,6 +979,15 @@ void draw_interface(Model &model, RenderTexture2D world, Texture2D sonar_image, 
         model.details_open = !model.details_open;
         model.settings_open = false;
         model.playback_open = false;
+        model.display_open = false;
+    }
+    header_x += 94 * s;
+    if (button(font, "Display", {header_x, layout.header.y, 85 * s, h}, active_mouse,
+               model.display_open)) {
+        model.display_open = !model.display_open;
+        model.settings_open = false;
+        model.details_open = false;
+        model.playback_open = false;
     }
     header_x += 94 * s;
     if (button(font, "Settings", {header_x, layout.header.y, 85 * s, h}, active_mouse,
@@ -965,6 +995,7 @@ void draw_interface(Model &model, RenderTexture2D world, Texture2D sonar_image, 
         model.settings_open = !model.settings_open;
         model.details_open = false;
         model.playback_open = false;
+        model.display_open = false;
     }
     header_x += 94 * s;
     if (button(font, "Help [H]", {header_x, layout.header.y, 95 * s, h}, active_mouse)) {
@@ -973,11 +1004,13 @@ void draw_interface(Model &model, RenderTexture2D world, Texture2D sonar_image, 
     if (IsKeyPressed(KEY_H)) {
         model.help_open = !model.help_open;
     }
-    const bool drawer = model.settings_open || model.details_open || model.playback_open;
+    const bool drawer =
+        model.settings_open || model.details_open || model.playback_open || model.display_open;
     if (drawer || model.help_open) {
         model.position_dragging = false;
     }
-    const bool over_drawer = drawer && CheckCollisionPointRec(mouse, box(layout.configuration));
+    const bool over_drawer =
+        drawer && CheckCollisionPointRec(mouse, box(drawer_area(model, layout)));
     const Vector2 content_mouse =
         model.help_open || model.camera_dragging || model.position_dragging || over_drawer
             ? Vector2{-10000, -10000}
@@ -1054,15 +1087,6 @@ void draw_interface(Model &model, RenderTexture2D world, Texture2D sonar_image, 
         model.wavefront_mode = true;
         model.restart_playback();
     }
-    if (button(font, model.all_returns ? "All returns: on" : "All returns: off",
-               {ray.x + 236 * s, ray.y + 36 * s, 195 * s, h}, content_mouse, model.all_returns)) {
-        model.all_returns = !model.all_returns;
-        model.restart_playback();
-    }
-    if (button(font, "Markers", {ray.x + 439 * s, ray.y + 36 * s, 86 * s, h}, content_mouse,
-               model.show_particle_markers)) {
-        model.show_particle_markers = !model.show_particle_markers;
-    }
     const auto area = layout.world;
     BeginScissorMode(static_cast<int>(area.x), static_cast<int>(area.y),
                      static_cast<int>(area.width), static_cast<int>(area.height));
@@ -1075,16 +1099,12 @@ void draw_interface(Model &model, RenderTexture2D world, Texture2D sonar_image, 
         draw_world2d(model, font, box(area));
     }
     EndScissorMode();
-    text_at(!model.wavefront_mode && model.received_count() == 0
+    text_at(model.move_sonar_mode ? "Drag TX / RX; release recalculates the scan"
+            : !model.wavefront_mode && model.received_count() == 0
                 ? "No returns: try Wavefront or another angle"
-            : model.wavefront_mode ? "Cyan: incident / Amber: reflected | relative fade"
-                                   : "Cyan: outward / Amber: return / Purple: apparent echo",
-            ray.x + 10 * s, ray.y + ray.height - 44 * s, 14, muted);
-    text_at(model.move_sonar_mode ? "Drag TX / RX; release updates all 400 angles"
-            : model.route_playing ? "Route demo: stationary scan snapshots along path"
-            : model.sonar_aligned ? "SONAR frame: +X up / +Y left, matching image"
-                                  : "Drag in 3D to orbit; Align sonar matches image",
-            ray.x + 10 * s, ray.y + ray.height - 22 * s, 13, muted);
+            : model.wavefront_mode ? "Cyan: incident / Amber: reflected"
+                                   : "Cyan out / Amber return / Purple apparent",
+            ray.x + 10 * s, ray.y + ray.height - 25 * s, 14, muted);
     // Retain established controls in an independent native vector panel, not a full-window bitmap.
     const auto draw_panel = [&](Rectangle source, Box destination, const auto &draw,
                                 Vector2 input) {
@@ -1139,6 +1159,7 @@ void draw_interface(Model &model, RenderTexture2D world, Texture2D sonar_image, 
     if (button(font, "Playback...", {t.x + t.width - 130 * s, y, 130 * s, h}, content_mouse,
                model.playback_open)) {
         model.playback_open = !model.playback_open;
+        model.display_open = false;
         model.settings_open = false;
         model.details_open = false;
     }
@@ -1245,7 +1266,7 @@ void draw_interface(Model &model, RenderTexture2D world, Texture2D sonar_image, 
         }
     }
     if (drawer) {
-        const Box p = model.settings_open ? layout.configuration : layout.inspector;
+        const Box p = drawer_area(model, layout);
         DrawRectangle(static_cast<int>(p.x - 5), static_cast<int>(p.y - 5),
                       static_cast<int>(p.width + 10), static_cast<int>(p.height + 10),
                       Color{3, 9, 15, 235});
@@ -1253,7 +1274,51 @@ void draw_interface(Model &model, RenderTexture2D world, Texture2D sonar_image, 
             model.help_open || model.camera_dragging || model.position_dragging
                 ? Vector2{-10000, -10000}
                 : mouse;
-        if (model.playback_open) {
+        if (model.display_open) {
+            DrawRectangleRec(box(p), panel);
+            const float px = p.x + 18;
+            float py = p.y + 20;
+            label(font, "DISPLAY", px, py, 21);
+            py += 42;
+            label(font, "Sonar image", px, py, 18, cyan);
+            py += 28;
+            const auto brightness = [&](const std::string &caption, double &value, double low,
+                                        double high, double step) {
+                label(font, caption, px, py + 5, 18);
+                if (button(font, "-", {p.x + p.width - 88, py, 30, 28}, drawer_mouse)) {
+                    value = std::max(low, value - step);
+                }
+                if (button(font, "+", {p.x + p.width - 48, py, 30, 28}, drawer_mouse)) {
+                    value = std::min(high, value + step);
+                }
+                py += 42;
+            };
+            brightness("Gain: " + number(model.gain_db, 0) + " dB", model.gain_db, -40, 60, 5);
+            brightness("Span: " + number(model.dynamic_range_db, 0) + " dB", model.dynamic_range_db,
+                       20, 120, 10);
+            wrapped(font, "Raw and Estimated share this brightness reference.", px, py,
+                    p.width - 36, 18, muted);
+            py += 62;
+            label(font, "World view", px, py, 18, cyan);
+            py += 30;
+            if (button(font, model.all_returns ? "All returns: on" : "All returns: off",
+                       {px, py, p.width - 36, 30}, drawer_mouse, model.all_returns)) {
+                model.all_returns = !model.all_returns;
+                model.restart_playback();
+            }
+            py += 42;
+            if (button(font,
+                       model.show_particle_markers ? "Particle markers: on"
+                                                   : "Particle markers: off",
+                       {px, py, p.width - 36, 30}, drawer_mouse, model.show_particle_markers)) {
+                model.show_particle_markers = !model.show_particle_markers;
+            }
+            py += 46;
+            wrapped(font,
+                    "Drag the 3D view to orbit. Move sonar uses the pool top view; Align sonar "
+                    "matches the image frame.",
+                    px, py, p.width - 36, 18, muted);
+        } else if (model.playback_open) {
             DrawRectangleRec(box(p), panel);
             const float px = p.x + 18;
             float py = p.y + 20;
@@ -1317,9 +1382,6 @@ void draw_interface(Model &model, RenderTexture2D world, Texture2D sonar_image, 
         }
     }
     text_at(model.status, layout.footer.x, layout.footer.y + 3, 14, model.error ? amber : muted);
-    text_at("Approximate geometry/scattering; no calibrated pressure, interference or "
-            "measured-data classification.",
-            layout.footer.x, layout.footer.y + 23 * s, 13, muted);
     if (model.help_open) {
         DrawRectangle(0, 0, GetScreenWidth(), GetScreenHeight(), Color{0, 0, 0, 210});
         const float width = std::min(850.0F, static_cast<float>(GetScreenWidth()) - 40),

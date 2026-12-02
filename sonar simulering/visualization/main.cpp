@@ -58,6 +58,7 @@ int main(int argc, char **argv) {
         unsigned benchmark_frames = 0;
         bool history_qa = false;
         bool playback_qa = false;
+        bool display_qa = false;
         bool estimated_qa = false;
         bool coordinates_qa = false;
         bool route_qa = false;
@@ -86,6 +87,8 @@ int main(int argc, char **argv) {
                 history_qa = true;
             } else if (argument == "--playback") {
                 playback_qa = true;
+            } else if (argument == "--display") {
+                display_qa = true;
             } else if (argument == "--align-sonar") {
                 align_sonar = true;
             } else if (argument == "--wavefront") {
@@ -144,12 +147,14 @@ int main(int argc, char **argv) {
             model.all_returns = true;
         }
         model.scattering_controls = scattering_controls;
-        model.settings_open = scattering_controls;
-        model.details_open = details && !scattering_controls;
+        model.settings_open = scattering_controls && !display_qa && !playback_qa;
+        model.details_open = details && !scattering_controls && !display_qa && !playback_qa;
         model.help_open = guide;
-        model.playback_open = playback_qa;
+        model.display_open = display_qa;
+        model.playback_open = playback_qa && !display_qa;
         model.set_estimated_pool(estimated_qa);
         model.show_pool_coordinates = coordinates_qa;
+        const unsigned initial_scan_revision = model.scan_revision;
         if (route_qa) {
             model.set_route_playing(true);
             if (smoke_test) {
@@ -204,15 +209,19 @@ int main(int argc, char **argv) {
         double submit_cpu_ms = 0;
         while (!WindowShouldClose()) {
             if (IsKeyPressed(KEY_ESCAPE)) {
-                if (model.position_dragging || model.move_sonar_mode) {
+                if (model.position_dragging) {
                     model.position_dragging = false;
                     model.move_sonar_mode = false;
                 } else if (model.help_open) {
                     model.help_open = false;
-                } else if (model.settings_open || model.details_open || model.playback_open) {
+                } else if (model.settings_open || model.details_open || model.playback_open ||
+                           model.display_open) {
                     model.settings_open = false;
                     model.details_open = false;
                     model.playback_open = false;
+                    model.display_open = false;
+                } else if (model.move_sonar_mode) {
+                    model.move_sonar_mode = false;
                 } else {
                     break;
                 }
@@ -251,7 +260,12 @@ int main(int argc, char **argv) {
                                  .count();
             EndDrawing();
             ++frames;
-            if ((benchmark_frames && frames >= benchmark_frames) || (smoke_test && frames >= 8)) {
+            const bool route_rendered = !route_qa || model.scan_revision != initial_scan_revision;
+            if (smoke_test && !route_rendered && frames >= 300) {
+                throw std::runtime_error("route smoke test did not render a new scan");
+            }
+            if ((benchmark_frames && frames >= benchmark_frames) ||
+                (smoke_test && frames >= 8 && route_rendered)) {
                 if (!screenshot_path.empty()) {
                     TakeScreenshot(screenshot_path.string().c_str());
                 }

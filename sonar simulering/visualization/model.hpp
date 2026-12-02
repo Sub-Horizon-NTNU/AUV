@@ -6,7 +6,10 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
+#include <future>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -23,6 +26,21 @@ struct EmittedFront {
     double age_s{};
 };
 
+// A worker builds this value from copied inputs without accessing Model or graphics.
+struct ScanSnapshot {
+    sonar::Config config;
+    unsigned angle_grad{};
+    FilterStrength strength{FilterStrength::Balanced};
+    sonar::Ping ping;
+    ScanProfiles profiles;
+    std::vector<sonar::Vec3> particles;
+    double reference{};
+    PoolEstimate estimate;
+    GeometricWavefront wavefront;
+};
+
+ScanSnapshot build_scan_snapshot(sonar::Config config, unsigned angle_grad, FilterStrength strength);
+
 // Owns a selected ping and all 400 stationary scan profiles. Display changes reuse the scan.
 struct Model {
     sonar::Config config;
@@ -36,7 +54,8 @@ struct Model {
     unsigned estimate_revision{};
     FilterStrength filter_strength{FilterStrength::Balanced};
     bool show_pool_coordinates{};
-    static constexpr unsigned route_steps = 48;
+    static constexpr unsigned route_steps = 120;
+    static constexpr double route_step_seconds = 0.2;
     bool route_playing{};
     bool estimated_pool{};
     Channel channel{Channel::Combined};
@@ -55,6 +74,7 @@ struct Model {
     bool playing{true};
     bool loop_playback{true};
     bool playback_open{};
+    bool display_open{};
     bool transport_fade{true};
     double playback_seconds{5};
     double simulation_window_ms{}; // Zero selects the automatic physical display horizon.
@@ -91,6 +111,7 @@ struct Model {
     void set_estimated_pool(bool enabled);
     void set_filter_strength(FilterStrength strength);
     void set_route_playing(bool enabled);
+    bool route_scan_pending() const;
     sonar::Vec3 route_waypoint(unsigned index) const;
     double image_energy(unsigned heading, std::size_t bin) const;
     void select(std::size_t index);
@@ -119,8 +140,21 @@ struct Model {
     sonar::Vec3 pool_to_sonar(sonar::Vec3 position) const;
 
   private:
+    struct RouteRequest {
+        sonar::Config config;
+        unsigned angle_grad{};
+        FilterStrength strength{};
+        std::uint64_t generation{};
+    };
     unsigned route_index{};
     double route_elapsed_s{};
+    std::uint64_t route_generation{};
+    std::uint64_t route_job_generation{};
+    std::optional<RouteRequest> pending_route;
+    // Never reset while running on a UI path. The future may join during Model destruction.
+    std::future<ScanSnapshot> route_future;
+    void invalidate_route_work();
+    void install_snapshot(ScanSnapshot snapshot, bool preserve_playback);
     void advance_route(double seconds);
 };
 

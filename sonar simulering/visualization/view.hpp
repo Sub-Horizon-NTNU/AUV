@@ -4,6 +4,9 @@
 #include "model.hpp"
 #include "raylib.h"
 
+#include <cstdint>
+#include <vector>
+
 namespace viewer {
 
 struct SonarTexture {
@@ -14,6 +17,10 @@ struct SonarTexture {
     bool estimated_pool{};
     double gain_db{};
     double dynamic_range_db{};
+    // Maps each screen pixel to a polar sample. Reused while size/bin count stay fixed.
+    std::vector<std::uint32_t> sample_map;
+    std::vector<Color> pixels;
+    std::size_t mapped_bins{};
 };
 struct CameraInput {
     bool dragging{};

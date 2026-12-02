@@ -3,9 +3,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <exception>
 #include <iostream>
 #include <stdexcept>
+#include <thread>
 
 namespace {
 
@@ -17,6 +19,15 @@ void check(bool condition, const char *message) {
 
 void near(sonar::Vec3 actual, sonar::Vec3 expected, const char *message) {
     check(sonar::length(actual - expected) < 1e-8, message);
+}
+
+void finish_route_job(viewer::Model &model) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (model.route_scan_pending() && std::chrono::steady_clock::now() < deadline) {
+        model.tick(0);
+        std::this_thread::yield();
+    }
+    check(!model.route_scan_pending(), "asynchronous route scan must finish within the bounded test poll");
 }
 
 } // namespace
@@ -382,22 +393,73 @@ int main() {
              "invalid move preserves the committed position");
         check(model.scan_revision == moved_revision && model.scan[0].data() == moved_scan,
               "invalid move preserves the previous scan cache");
+        check(viewer::Model::route_steps == 120 && viewer::Model::route_step_seconds == 0.2,
+              "route uses shorter steps while preserving its 24 second loop");
         model.set_route_playing(true);
-        model.tick(0.49);
-        check(model.scan_revision == moved_revision, "route waits for the next scan snapshot");
+        model.tick(0.19);
+        check(model.scan_revision == moved_revision && !model.route_scan_pending(),
+              "route waits for the next short snapshot interval");
         model.tick(0.02);
-        check(model.scan_revision == moved_revision + 1 &&
+        check(model.scan_revision == moved_revision && model.route_scan_pending(),
+              "dispatching a route scan does not synchronously replace the displayed snapshot");
+        model.set_angle(53);
+        model.progress = 0.37;
+        model.playing = false;
+        model.draft.settings.transmit_duration_us = 33;
+        const auto route_channel = model.channel;
+        finish_route_job(model);
+        check(model.scan_revision == moved_revision + 1 && model.ping.angle_grad == 53 &&
+                  model.progress == 0.37 && !model.playing && model.channel == route_channel &&
                   model.config.pose.position_m.z == moved_pose.z &&
+                  model.draft.settings.transmit_duration_us == 33 &&
                   model.filter_strength == viewer::FilterStrength::Relaxed,
-              "route updates the scan and preserves depth and filter strength");
-        const auto first_waypoint = model.config.pose.position_m;
-        model.tick(0.5);
-        check(model.scan_revision == moved_revision + 2 &&
-                  sonar::length(model.config.pose.position_m - first_waypoint) > 0,
-              "successive route scans use different positions");
+              "async commit preserves current heading, playback, draft and channel without starving the scan");
+        near(model.draft.pose.position_m, model.config.pose.position_m, "async commit synchronizes draft pose");
+        for (std::size_t bin = 0; bin < model.ping.profile.size(); ++bin) {
+            check(model.ping.profile[bin].direct_intensity == model.scan[53][bin].direct_intensity &&
+                      model.ping.profile[bin].multipath_intensity == model.scan[53][bin].multipath_intensity,
+                  "current ping is refreshed at commit if heading changed during background work");
+        }
+        const auto before_pause = model.scan_revision;
+        model.tick(0.2);
+        check(model.route_scan_pending(), "next waypoint schedules one background scan");
         model.set_route_playing(false);
-        model.tick(1);
-        check(model.scan_revision == moved_revision + 2, "paused route keeps the last scan");
+        finish_route_job(model);
+        check(model.scan_revision == before_pause, "paused route discards a completed stale snapshot");
+        model.set_route_playing(true);
+        model.tick(0.2);
+        const auto before_filter = model.scan_revision;
+        model.set_filter_strength(viewer::FilterStrength::Strict);
+        finish_route_job(model);
+        check(model.scan_revision == before_filter && model.filter_strength == viewer::FilterStrength::Strict,
+              "a filter change invalidates in-flight route inference without replacing raw profiles");
+        model.tick(0.2);
+        finish_route_job(model);
+        check(model.scan_revision == before_filter + 1 && model.filter_strength == viewer::FilterStrength::Strict,
+              "subsequent route work uses the current filter");
+        model.tick(0.2);
+        config = model.config;
+        check(model.apply(config, model.ping.angle_grad), "explicit apply succeeds while route worker is busy");
+        const auto applied_revision = model.scan_revision;
+        finish_route_job(model);
+        check(!model.route_playing && model.scan_revision == applied_revision,
+              "explicit apply invalidates route work and prevents a stale commit");
+        model.set_route_playing(true);
+        model.tick(0.2);
+        check(model.move_stationary({3.2, 2.1, 0}), "manual movement supersedes in-flight route work");
+        const auto manual_revision = model.scan_revision;
+        finish_route_job(model);
+        near(model.config.pose.position_m, {3.2, 2.1, moved_pose.z}, "stale worker cannot undo manual movement");
+        check(model.scan_revision == manual_revision, "manual movement has only its one synchronous cache commit");
+        model.set_route_playing(true);
+        const auto before_stall = model.scan_revision;
+        model.tick(0.2);
+        model.tick(1.8);
+        finish_route_job(model);
+        check(model.scan_revision > before_stall && model.scan_revision <= before_stall + 2,
+              "slow computation coalesces intermediate waypoints instead of queueing ten full scans");
+        model.set_route_playing(false);
+        finish_route_job(model);
         config = model.config;
         config.settings.max_range_m = 0.75;
         check(model.apply(config, 0) && model.echo() == nullptr,
