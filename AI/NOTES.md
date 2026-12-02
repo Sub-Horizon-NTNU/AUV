@@ -12,6 +12,8 @@ Tool paths, generated VS Code settings, build caches and exported data are local
 
 ## Current project state
 
+- The [pool estimation benchmark](../sonar%20simulering/docs/benchmarks/README.md) compares all three filter presets on 23 simulated scenes. Balanced gave the most estimates within 10 cm (19 of 23), but failed by over 15 m in combined stress. The report links the CSV and reproduction command.
+
 - `sonar_core` traces a Ping360-style fan in a rectangular pool. The CLI exports paths, echoes and range profiles. The optional raylib viewer shows those results and fits candidate wall sections from the simulated scan.
 - The numerical API defaults to reciprocal returns. The example pool selects receiver-path tracing, roughness and particle scattering. The example parameters and energies are illustrative. Compare against measured data before drawing conclusions about real pool performance.
 - [Sonar theory](../sonar%20simulering/docs/sonar-theory.md) explains the physics and plots. The [system guide](../sonar%20simulering/docs/simulator-system.md) maps the numerical pipeline to code and includes a reproducible single-wall check.

@@ -146,7 +146,9 @@ int main(int argc, char **argv) {
         if (returns) {
             model.all_returns = true;
         }
-        model.scattering_controls = scattering_controls;
+        if (scattering_controls) {
+            model.settings_tab = viewer::SettingsTab::Scattering;
+        }
         model.settings_open = scattering_controls && !display_qa && !playback_qa;
         model.details_open = details && !scattering_controls && !display_qa && !playback_qa;
         model.help_open = guide;

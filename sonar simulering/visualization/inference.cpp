@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bitset>
 #include <cmath>
+#include <deque>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -19,6 +20,7 @@ struct Point {
     unsigned angle{};
     double x{};
     double y{};
+    std::size_t leading_bin{};
 };
 
 struct PlaneCandidate {
@@ -91,6 +93,27 @@ void validate_options(const InferenceOptions &options) {
     }
 }
 
+template <class Prefer>
+std::vector<double> window_extrema(const std::vector<double> &samples, std::size_t radius,
+                                   Prefer prefer) {
+    std::vector<double> result(samples.size());
+    std::deque<std::size_t> candidates;
+    std::size_t next = 0;
+    for (std::size_t index = 0; index < samples.size(); ++index) {
+        while (next < samples.size() && next <= index + radius) {
+            while (!candidates.empty() && prefer(samples[next], samples[candidates.back()])) {
+                candidates.pop_back();
+            }
+            candidates.push_back(next++);
+        }
+        while (candidates.front() + radius < index) {
+            candidates.pop_front();
+        }
+        result[index] = samples[candidates.front()];
+    }
+    return result;
+}
+
 std::vector<Point> peak_points(const ScanProfiles &profiles, const InferenceOptions &options,
                                double &bin_width, double &range) {
     std::size_t sample_count = 0;
@@ -123,6 +146,7 @@ std::vector<Point> peak_points(const ScanProfiles &profiles, const InferenceOpti
             throw std::invalid_argument("inference scan bin counts must agree");
         }
         double peak = 0;
+        std::vector<double> signal(profile.size());
         for (std::size_t index = 0; index < profile.size(); ++index) {
             const auto &bin = profile[index];
             if (!std::isfinite(bin.center_range_m) ||
@@ -135,21 +159,33 @@ std::vector<Point> peak_points(const ScanProfiles &profiles, const InferenceOpti
                 throw std::invalid_argument(
                     "inference requires finite nonnegative signals and consistent bin centers");
             }
-            peak = std::max(peak, total(bin));
+            signal[index] = total(bin);
+            peak = std::max(peak, signal[index]);
         }
         if (peak == 0) {
             continue;
         }
         const double floor = peak * options.relative_peak_floor;
+        // Remove a smooth local baseline using only the combined profile. The window
+        // is wider than the transmitted pulse, so narrow echoes remain as peaks.
+        const auto radius =
+            static_cast<std::size_t>(std::min(static_cast<double>(profile.size() - 1),
+                                              std::ceil(options.pulse_width_m / bin_width) + 2));
+        const auto minima =
+            window_extrema(signal, radius, [](double a, double b) { return a < b; });
+        const auto baseline =
+            window_extrema(minima, radius, [](double a, double b) { return a > b; });
+        for (std::size_t index = 0; index < signal.size(); ++index) {
+            signal[index] -= baseline[index];
+        }
         unsigned peaks = 0;
         for (std::size_t index = 0; index < profile.size() && peaks < maximum_peaks_per_angle;) {
-            if (profile[index].center_range_m < options.minimum_range_m ||
-                total(profile[index]) <= floor) {
+            if (profile[index].center_range_m < options.minimum_range_m || signal[index] <= floor) {
                 ++index;
                 continue;
             }
             const std::size_t first = index;
-            while (index < profile.size() && total(profile[index]) > floor) {
+            while (index < profile.size() && signal[index] > floor) {
                 ++index;
             }
             const double width = static_cast<double>(index - first) * bin_width;
@@ -162,10 +198,23 @@ std::vector<Point> peak_points(const ScanProfiles &profiles, const InferenceOpti
             const double r =
                 std::max(options.minimum_range_m, profile[first].center_range_m - bin_width / 2);
             const double bearing = angle * 0.9 * radians;
-            points.push_back({angle, r * std::cos(bearing), r * std::sin(bearing)});
+            points.push_back({angle, r * std::cos(bearing), r * std::sin(bearing), first});
             ++peaks;
         }
     }
+    // A floor/surface return can repeat at a fixed range as the head turns. A
+    // tangent to that ring can otherwise collect enough votes to look like a wall.
+    std::vector<std::array<unsigned, 4>> bin_support(sample_count);
+    for (const auto &point : points) {
+        ++bin_support[point.leading_bin][point.angle / 100];
+    }
+    points.erase(std::remove_if(points.begin(), points.end(),
+                                [&](const Point &point) {
+                                    const auto &quadrants = bin_support[point.leading_bin];
+                                    return std::all_of(quadrants.begin(), quadrants.end(),
+                                                       [](unsigned count) { return count >= 40; });
+                                }),
+                 points.end());
     return points;
 }
 
@@ -214,9 +263,14 @@ Orientation evaluate_orientation(const std::vector<Point> &points, double angle_
         }
     }
     double global_best = 0;
+    double strongest_offset = 0;
     for (const auto &side : supported) {
         for (const auto &candidate : side) {
-            global_best = std::max(global_best, candidate.count + 2.0 * candidate.run);
+            const double evidence = candidate.count + 2.0 * candidate.run;
+            if (evidence > global_best) {
+                global_best = evidence;
+                strongest_offset = candidate.offset;
+            }
         }
     }
     for (unsigned side = 0; side < 4; ++side) {
@@ -228,8 +282,11 @@ Orientation evaluate_orientation(const std::vector<Point> &points, double angle_
             // A short accidental inner line cannot displace a much more persistent
             // plane. Among substantial alternatives, proximity wins over brightness.
             const double evidence = candidate.count + 2.0 * candidate.run;
+            // A farther wall can subtend fewer headings than the strongest geometric
+            // support elsewhere in the scan. Scale only the cross-wall gate.
+            const double coverage = std::min(1.0, strongest_offset / candidate.offset);
             if (evidence < strongest * options.relative_support_fraction ||
-                evidence < global_best * options.global_support_fraction) {
+                evidence < global_best * options.global_support_fraction * coverage) {
                 continue;
             }
             if (!result.planes[side].supported || candidate.offset < result.planes[side].offset) {
@@ -333,7 +390,7 @@ EstimatedWall refine_wall(const std::vector<Point> &points, double nx, double ny
 void InferenceOptions::set_strength(FilterStrength strength) {
     switch (strength) {
     case FilterStrength::Relaxed:
-        relative_peak_floor = 1e-7;
+        relative_peak_floor = 1e-8;
         minimum_support_angles = 14;
         minimum_consecutive_angles = 5;
         maximum_gap_angles = 4;
@@ -342,11 +399,11 @@ void InferenceOptions::set_strength(FilterStrength strength) {
         retention_width_scale = 1.8;
         break;
     case FilterStrength::Balanced:
-        relative_peak_floor = 1e-6;
+        relative_peak_floor = 1e-7;
         minimum_support_angles = 18;
         minimum_consecutive_angles = 7;
         maximum_gap_angles = 2;
-        relative_support_fraction = 0.75;
+        relative_support_fraction = 0.85;
         global_support_fraction = 0.25;
         retention_width_scale = 1.25;
         break;

@@ -85,6 +85,10 @@ Config read_config(std::istream &input) {
         {"frequency_hz", &config.settings.frequency_hz},
         {"surface_roughness_m", &config.settings.surface_roughness_m},
         {"volume_strength", &config.settings.volume_strength},
+        {"water_backscatter_per_m", &config.settings.water_backscatter_per_m},
+        {"water_current_x_m_s", &config.settings.water_current_x_m_s},
+        {"water_current_y_m_s", &config.settings.water_current_y_m_s},
+        {"water_time_s", &config.settings.water_time_s},
         {"receiver_radius_m", &config.settings.receiver_radius_m},
     };
     const std::map<std::string, unsigned *> counts{

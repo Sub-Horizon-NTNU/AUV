@@ -65,7 +65,7 @@ ctest --test-dir build --output-on-failure
 
 The same CMake commands work with CMake 3.20+, a C++17 compiler and Ninja on `PATH`; on Unix-like systems invoke `./build/sonar_sim`. Only the Windows toolchain listed below has been verified. `--scan` calculates all 400 motor angles at one fixed pose; it does not simulate scanning time or motion.
 
-Run `sonar_sim --help` for options. Without `--config`, API defaults use reciprocal returns, legacy surfaces and no particles. The supplied example enables receiver paths with an effective 0.05 m radius and one allowed diffuse-return wall reflection, roughness (0.15 mm RMS at 750 kHz) and 1024 particle proxies with strength 0.005 and seed 42. Select a fresh output subdirectory for each run: existing `echoes.csv`, `paths.csv` or `profiles.csv` files cause an error rather than an overwrite. CSV writing is not atomic as a set; an I/O failure can leave partial files. Inspect those files and rerun with a fresh directory.
+Run `sonar_sim --help` for options. Without `--config`, API defaults use reciprocal returns, legacy surfaces and no particles. The supplied example enables receiver paths with an effective 0.05 m radius and one allowed diffuse-return wall reflection, roughness (0.15 mm RMS at 750 kHz) and weak uniform water backscatter. The example pool is 50 × 25 × 3 m with the sonar centred and a 50 m range. Enable the point-scatterer stress test separately. Select a fresh output subdirectory for each run: existing `echoes.csv`, `paths.csv` or `profiles.csv` files cause an error rather than an overwrite. CSV writing is not atomic as a set; an I/O failure can leave partial files. Inspect those files and rerun with a fresh directory.
 
 If Windows cannot load GCC runtime DLLs, use CLion's toolchain environment or the `PATH` setup above. Configuration and CLI errors exit with code 1; check the reported file, line or option before rerunning.
 
@@ -89,11 +89,11 @@ Compare the selected ping's paths with a cached 400-angle simulated sonar image:
 | Up/Down arrows or echo `<` / `>` | Select another model echo. |
 | Space or `Pause` / `Play`; `Replay`; progress slider | Pause, replay or scrub the selected sound path. |
 | Click the received profile | Select the nearest eligible modeled arrival by apparent range. This is range selection, not measured-echo identification. |
-| Click the sonar image; `All`, `Direct`, `Multipath`, `Particles` | Select angle/range and filter contributions. Local +x points up and +y left. Overlapping echoes are not uniquely identified. |
+| Click the sonar image; `All`, `Direct`, `Multipath`, `Volume` | Select angle/range and filter contributions. Local +x points up and +y left. Overlapping echoes are not uniquely identified. |
 | `Ray paths` / `Wavefront` | Switch between received routes and the separate one-way geometric front. |
 | `Display` → `All returns` (default on) | Show accepted routes from the same ping simultaneously, with arrival markers/count on one receive clock. |
 | `Move sonar` | Enter pool-frame Top; drag TX/RX to preview a new XY position and release to recalculate the stationary scan. |
-| `Scattering >` | Edit legacy/roughness model, RMS roughness and particle enable/count/strength; apply the draft together. |
+| `Scattering >` | Edit legacy/roughness model, RMS roughness, Water scatter and point-scatterer stress test; apply the draft together. |
 | Draft `−` / `+`, then `Apply draft` | Change pool dimensions, sonar position, receive range or maximum outward contacts together. Invalid drafts retain the last valid simulation and show an error. |
 | `Reload config`; Escape | Reload the supplied file (or API defaults without one); Escape cancels movement/closes overlays before exiting the window. |
 
@@ -101,7 +101,7 @@ Draft edits are not saved to the config file. Orientation and other settings rem
 
 `Align sonar` applies the inverse full sonar pose so geometry matches the sonar image; selecting 3D or Side exits that alignment. 3D remains a free pool-frame camera with posed sonar axes, not an aligned 3D view. Axis colours are X red, Y green and Z blue. Sparse wavefront arrows show actual propagation direction: cyan before reflection, amber afterward, with only the wall-normal component reversed. Arrow length is a display glyph, not energy, pressure, a front normal or wake. `--align-sonar` selects the aligned startup view for QA.
 
-Cyan and amber mark outward and return route segments; profile channels distinguish direct/multipath surface and green particle contributions. Purple is the **apparent straight-line location**, not a real object, and may lie outside the view. Playback loops by default. Auto view uses `2*max_range_m/c` for all returns, the selected route time for selected-only mode, or `max_range_m/c` for wavefronts; the outward/total-length split follows each actual route. Image and profile share the maximum **combined** bin over all 400 angles. Each new pose/configuration gets its own scan peak, so brightness across positions is not an absolute energy comparison. Gain/span change only display scaling, not physics. The image is simulated, not measured sonar data; display filtering reuses scan data.
+Cyan and amber mark outward and return route segments; profile channels distinguish direct/multipath surface and green volume contributions. Purple is the **apparent straight-line location**, not a real object, and may lie outside the view. Playback loops by default. Auto view uses `2*max_range_m/c` for all returns, the selected route time for selected-only mode, or `max_range_m/c` for wavefronts; the outward/total-length split follows each actual route. Image and profile share the maximum **combined** bin over all 400 angles. Each new pose/configuration gets its own scan peak, so brightness across positions is not an absolute energy comparison. Gain/span change only display scaling, not physics. The image is simulated, not measured sonar data; display filtering reuses scan data.
 
 Moving TX/RX previews a position and performs one fresh 400-angle stationary scan on release. XY is clamped inside the effective-aperture margin; height, orientation, channel and head angle remain unchanged, and the draft position is synchronized. Escape or opening overlays cancels the preview. Change height in Settings. This is a sequence of stationary poses, not vehicle motion or a localization-accuracy test.
 
@@ -145,6 +145,8 @@ Edit [examples/pool.cfg](examples/pool.cfg). The format is `key=value`, with `#`
 | `max_outward_hits`, `range_samples` | Contact budget 1–16 (outward in reciprocal mode, total in receiver_paths); 200–1200 range bins. Defaults 4 and 600. |
 | `return_model`, `receiver_radius_m`, `return_reflections` | `reciprocal` (API default) or `receiver_paths`; effective radius 0.0001–0.5 m, strictly within pool clearance in receiver-path mode; 0 or 1 diffuse-return wall reflection (default 1). |
 | `surface_model`, `frequency_hz`, `surface_roughness_m` | `legacy` or `roughness`; frequency 500000–1000000 Hz and RMS roughness 0–0.01 m. API defaults: legacy, 750000 Hz, 0.0002 m. |
+| `water_backscatter_per_m` | Uniform relative volume backscatter coefficient in 1/m, from 0 to 1. API default 0, example 1e-8. |
+| `water_current_x_m_s`, `water_current_y_m_s`, `water_time_s` | Horizontal flow along pool axes (each −1 to 1 m/s) and snapshot time (0–3600 s). Defaults are zero. |
 | `volume_scatterers`, `volume_strength`, `volume_seed` | 0–4096 points, strength 0–1 and unsigned seed. API defaults: 0 points, 0.001 strength, seed 42. |
 
 The pool frame is right-handed: x/y are horizontal, z points up, the floor is z=0 and water surface is z=`pool_depth_m`. Local +x is the unrotated beam axis; positive head angle rotates toward local +y. CLI angles are integer gradians 0–399, with 1 gradian = 0.9 degrees. Launch azimuth/elevation fields are in the local sonar frame; path positions are in the pool frame. Positive pitch follows the stated right-handed rotation, pointing local +x toward negative pool z at +90 degrees.
@@ -180,7 +182,11 @@ For roughness, wavelength `λ=c/f` is about 1.97 mm at 1480 m/s and 750 kHz, and
 
 The coherent factor follows the energy square of the amplitude factor in [Delft §4.2.3](https://ocw.tudelft.nl/wp-content/uploads/Reader_chapter_4_01.pdf). That source's small-Rayleigh-parameter approximation is not valid across all allowed settings; extension to large roughness/angles and the receiver lobe are explicit heuristics. [Hansen's 2021 UiO introduction, pp. 3–4](https://www.uio.no/studier/emner/matnat/ifi/IN3015/h24/curriculum/sonar_introduction_2021_compressed.pdf) motivates the distinction between smooth specular surfaces, rough diffuse surfaces and volume scattering.
 
+Uniform water backscatter contributes directly to each volume-profile bin. The model weights the illuminated shell volume (beam solid angle × range² × radial bin width) by the configured coefficient, two-way spreading and absorption. Only water inside the pool and receive window contributes. The coefficient is illustrative and can be calibrated against a measured background. Estimated pool extracts peaks above a local baseline from the combined profile. The Volume channel combines continuous backscatter and any enabled point-scatterer returns. CSV path and echo rows describe discrete paths, while profiles also include the continuous background.
+
 Optional seeded uniform points represent sparse particles/bubbles, not reflection by homogeneous water. Each eligible point contributes one straight TX→point→RX path inside the finite fan, with relative per-particle strength, spreading and absorption. There are no reflected-particle paths, multiple scattering, bubble resonance, refraction or calibrated volume coefficients.
+
+`Settings → Current` compares stationary scans at different water times. Apply the gentle flow preset at time zero, then use **Advance water 10 s**. Horizontal flow advects a weak periodic concentration pattern and any enabled point scatterers, whose positions wrap at the pool edges. All 400 angles share one snapshot time. This isolates changing clutter from sonar motion. Propagation speed and surface returns are held fixed, so this mode omits Doppler and vehicle drift.
 
 At simultaneous edge/corner contacts, all tied planes are recorded and reflected. The lowest numbered face supplies terminal backscatter and incidence; continuation applies each tied plane's coefficient. `interaction_count` counts contact locations, not individual tied planes. Edge diffraction is absent.
 

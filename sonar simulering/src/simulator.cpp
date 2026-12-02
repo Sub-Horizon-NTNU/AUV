@@ -16,6 +16,14 @@ constexpr double pi = 3.14159265358979323846;
 constexpr double degrees_to_radians = pi / 180.0;
 constexpr double reference_range_m = 1.0;
 
+double advected_coordinate(double position, double drift, double period) {
+    if (drift == 0) {
+        return position;
+    }
+    const double wrapped = std::fmod(position + drift, period);
+    return wrapped < 0 ? wrapped + period : wrapped;
+}
+
 void require_range(double value, double lower, double upper, const char *name) {
     if (!std::isfinite(value) || value < lower || value > upper) {
         throw std::invalid_argument(std::string(name) + " must be finite and in [" +
@@ -283,8 +291,8 @@ void receive_path(const Config &config, Ping &ping, std::vector<PathVertex> path
 // independently of the angular grid used for diffuse and higher-order returns.
 void receive_single_wall_specular(const Config &config, Ping &ping) {
     const auto receiver = config.pose.position_m;
-    const double fan_solid_angle = horizontal_beam_width_deg * degrees_to_radians *
-                                   2 * std::sin(vertical_beam_width_deg * degrees_to_radians / 2);
+    const double fan_solid_angle = horizontal_beam_width_deg * degrees_to_radians * 2 *
+                                   std::sin(vertical_beam_width_deg * degrees_to_radians / 2);
     const auto first_ray_id = config.settings.horizontal_rays * config.settings.vertical_rays;
     for (unsigned face = 0; face < 6; ++face) {
         const auto direction = face_normal(face);
@@ -299,8 +307,7 @@ void receive_single_wall_specular(const Config &config, Ping &ping) {
         // The mirrored aperture subtends a cone at the transmitter. Approximate
         // its overlap with the fan by evaluating the fan at the cone axis.
         const double ratio = config.settings.receiver_radius_m / total_m;
-        const double cone_solid_angle =
-            2 * pi * ratio * ratio / (1 + std::sqrt(1 - ratio * ratio));
+        const double cone_solid_angle = 2 * pi * ratio * ratio / (1 + std::sqrt(1 - ratio * ratio));
         const double fraction = std::min(1.0, cone_solid_angle / fan_solid_angle);
         const double survival =
             reflection_coefficient(hit.primary, config.pool) * coherent_share(config.settings, 1);
@@ -545,9 +552,13 @@ std::vector<Vec3> volume_points(const Config &config) {
     };
     std::vector<Vec3> points;
     points.reserve(config.settings.volume_scatterers);
+    const double drift_x = config.settings.water_current_x_m_s * config.settings.water_time_s;
+    const double drift_y = config.settings.water_current_y_m_s * config.settings.water_time_s;
     for (unsigned index = 0; index < config.settings.volume_scatterers; ++index) {
-        points.push_back({unit() * config.pool.length_m, unit() * config.pool.width_m,
-                          unit() * config.pool.depth_m});
+        points.push_back(
+            {advected_coordinate(unit() * config.pool.length_m, drift_x, config.pool.length_m),
+             advected_coordinate(unit() * config.pool.width_m, drift_y, config.pool.width_m),
+             unit() * config.pool.depth_m});
     }
     return points;
 }
@@ -648,6 +659,10 @@ void validate(const Config &config) {
     require_range(config.settings.surface_roughness_m, 0, 0.01, "surface_roughness_m");
     require_count(config.settings.volume_scatterers, 0, 4096, "volume_scatterers");
     require_range(config.settings.volume_strength, 0, 1, "volume_strength");
+    require_range(config.settings.water_backscatter_per_m, 0, 1, "water_backscatter_per_m");
+    require_range(config.settings.water_current_x_m_s, -1, 1, "water_current_x_m_s");
+    require_range(config.settings.water_current_y_m_s, -1, 1, "water_current_y_m_s");
+    require_range(config.settings.water_time_s, 0, 3600, "water_time_s");
     if (config.settings.return_model != ReturnModel::Reciprocal &&
         config.settings.return_model != ReturnModel::ReceiverPaths) {
         throw std::invalid_argument("unsupported return_model");
@@ -677,6 +692,18 @@ Ping simulate_ping(const Config &config, unsigned angle_grad) {
     ping.angle_grad = angle_grad;
     ping.profile.resize(config.settings.range_samples);
     const double bin_width = config.settings.max_range_m / config.settings.range_samples;
+    std::vector<double> water_width;
+    if (config.settings.water_backscatter_per_m > 0) {
+        water_width.resize(ping.profile.size());
+    }
+    const auto &settings = config.settings;
+    const bool current_on = settings.water_current_x_m_s != 0 || settings.water_current_y_m_s != 0;
+    const double kx = 4 * pi / config.pool.length_m;
+    const double ky = 4 * pi / config.pool.width_m;
+    const double start_x =
+        kx * (config.pose.position_m.x - settings.water_current_x_m_s * settings.water_time_s);
+    const double start_y =
+        ky * (config.pose.position_m.y - settings.water_current_y_m_s * settings.water_time_s);
     for (std::size_t index = 0; index < ping.profile.size(); ++index) {
         ping.profile[index].center_range_m = (static_cast<double>(index) + 0.5) * bin_width;
     }
@@ -700,17 +727,53 @@ Ping simulate_ping(const Config &config, unsigned angle_grad) {
                              std::cos(elevation) * std::sin(azimuth), std::sin(elevation)};
             const Vec3 direction = rotate(local, config.pose);
             const unsigned ray_id = horizontal * config.settings.vertical_rays + vertical;
+            const double weight = std::cos(elevation) / total_weight;
+            if (!water_width.empty()) {
+                const double wall_range =
+                    next_hit(config.pose.position_m, direction, config.pool).distance_m;
+                for (std::size_t bin = 0; bin < water_width.size(); ++bin) {
+                    const double begin = static_cast<double>(bin) * bin_width;
+                    if (begin >= wall_range) {
+                        break;
+                    }
+                    const double low = std::max(begin, minimum_range_m);
+                    const double high = std::min(begin + bin_width, wall_range);
+                    if (high <= low) {
+                        continue;
+                    }
+                    const double r = (low + high) / 2;
+                    // Two periodic concentration variations advect with the horizontal current.
+                    // They change scattering strength, not the propagation speed.
+                    const double density =
+                        current_on ? 1 + 0.18 * (std::sin(start_x + kx * direction.x * r) +
+                                                 std::cos(start_y + ky * direction.y * r))
+                                   : 1;
+                    water_width[bin] += weight * (high - low) * density;
+                }
+            }
             if (config.settings.return_model == ReturnModel::Reciprocal) {
-                trace_ray(config, direction, ray_id, azimuth_deg, elevation_deg,
-                          std::cos(elevation) / total_weight, ping);
+                trace_ray(config, direction, ray_id, azimuth_deg, elevation_deg, weight, ping);
             } else {
-                trace_receiver_ray(config, direction, ray_id, azimuth_deg, elevation_deg,
-                                   std::cos(elevation) / total_weight, ping);
+                trace_receiver_ray(config, direction, ray_id, azimuth_deg, elevation_deg, weight,
+                                   ping);
             }
         }
     }
     if (config.settings.return_model == ReturnModel::ReceiverPaths) {
         receive_single_wall_specular(config, ping);
+    }
+    // Shell volume is solid_angle * range² * dr. Apply the existing two-way spreading
+    // and absorption to its diffuse return, using bin-centre quadrature.
+    const double fan_solid_angle = horizontal_beam_width_deg * degrees_to_radians * 2 *
+                                   std::sin(vertical_beam_width_deg * degrees_to_radians / 2);
+    for (std::size_t bin = 0; bin < water_width.size(); ++bin) {
+        const double range = ping.profile[bin].center_range_m;
+        const double spreading_range = std::max(reference_range_m, range);
+        const double spreading = reference_range_m / spreading_range;
+        ping.profile[bin].volume_intensity +=
+            config.settings.water_backscatter_per_m * fan_solid_angle * range * range *
+            water_width[bin] * spreading * spreading * spreading * spreading *
+            std::exp(-2 * config.settings.absorption_per_m * range);
     }
     scatter_volume(config, angle_grad, ping);
     for (auto &echo : ping.echoes) {

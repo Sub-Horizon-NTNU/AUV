@@ -69,6 +69,12 @@ struct Settings {
     unsigned volume_scatterers{};
     unsigned volume_seed{42};
     double volume_strength{0.001};
+    // Uniform volume backscatter coefficient (1/m), scaled to the relative energy model.
+    double water_backscatter_per_m{};
+    // Horizontal advection in pool axes at a fixed scan snapshot time.
+    double water_current_x_m_s{};
+    double water_current_y_m_s{};
+    double water_time_s{};
     ReturnModel return_model{ReturnModel::Reciprocal};
     // Effective geometric capture aperture, NOT a measured Ping360 transducer radius.
     double receiver_radius_m{0.05};

@@ -18,11 +18,11 @@ struct InferenceOptions {
     // leading edges; this width is retained as conservative range uncertainty.
     double pulse_width_m{0.015};
     double minimum_range_m{0.75};
-    double relative_peak_floor{1e-6};
+    double relative_peak_floor{1e-7};
     unsigned minimum_support_angles{18};
     unsigned minimum_consecutive_angles{7};
     unsigned maximum_gap_angles{2};
-    double relative_support_fraction{0.75};
+    double relative_support_fraction{0.85};
     double global_support_fraction{0.25};
     double retention_width_scale{1.25};
     // Changes filtering/evidence settings only; acquisition widths/ranges are preserved.

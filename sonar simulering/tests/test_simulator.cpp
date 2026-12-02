@@ -288,6 +288,62 @@ void roughness_surface_model() {
     }
 }
 
+void uniform_water_backscatter() {
+    std::istringstream input("water_backscatter_per_m=0.00000001\n");
+    auto config = sonar::read_config(input);
+    config.settings.max_range_m = 10;
+    config.settings.horizontal_rays = 1;
+    config.settings.vertical_rays = 1;
+    const auto weak = sonar::simulate_ping(config, 0);
+    config.settings.water_backscatter_per_m *= 2;
+    const auto strong = sonar::simulate_ping(config, 0);
+    for (std::size_t bin = 0; bin < weak.profile.size(); ++bin) {
+        const auto &sample = weak.profile[bin];
+        if (sample.center_range_m > 1 && sample.center_range_m < 4.9) {
+            check(sample.volume_intensity > 0 &&
+                      strong.profile[bin].volume_intensity == 2 * sample.volume_intensity,
+                  "uniform water return scales with backscatter strength");
+        } else if (sample.center_range_m < 0.73 || sample.center_range_m > 5.02) {
+            check(sample.volume_intensity == 0,
+                  "water return is clipped to the receiver window and front wall");
+        }
+    }
+    check(std::none_of(strong.echoes.begin(), strong.echoes.end(),
+                       [](const auto &echo) { return echo.kind == sonar::EchoKind::Volume; }),
+          "continuous water return does not fabricate point echoes");
+}
+
+void water_current_advects_scattering() {
+    std::istringstream input("water_current_x_m_s=0.1\nwater_current_y_m_s=-0.05\n"
+                             "water_time_s=0\nwater_backscatter_per_m=1e-8\n");
+    auto config = sonar::read_config(input);
+    config.settings.volume_scatterers = 4;
+    const auto before_points = sonar::volume_points(config);
+    config.settings.water_time_s = 10;
+    const auto after_points = sonar::volume_points(config);
+    const auto wrap = [](double value, double period) { return std::fmod(value + period, period); };
+    for (std::size_t i = 0; i < before_points.size(); ++i) {
+        near(after_points[i].x, wrap(before_points[i].x + 1, config.pool.length_m),
+             "current advects point scatterers along X");
+        near(after_points[i].y, wrap(before_points[i].y - 0.5, config.pool.width_m),
+             "current advects point scatterers along Y");
+        near(after_points[i].z, before_points[i].z, "horizontal flow preserves particle depth");
+    }
+
+    config.settings.volume_scatterers = 0;
+    const auto after = sonar::simulate_ping(config, 0);
+    config.settings.water_time_s = 0;
+    const auto before = sonar::simulate_ping(config, 0);
+    bool water_changed = false;
+    for (std::size_t i = 0; i < before.profile.size(); ++i) {
+        check(before.profile[i].direct_intensity == after.profile[i].direct_intensity &&
+                  before.profile[i].multipath_intensity == after.profile[i].multipath_intensity,
+              "drift must leave surface echo bins unchanged");
+        water_changed |= before.profile[i].volume_intensity != after.profile[i].volume_intensity;
+    }
+    check(water_changed, "drift changes the diffuse background without point scatterers");
+}
+
 void volume_scattering() {
     auto config = single_ray();
     config.settings.volume_scatterers = 32;
@@ -420,8 +476,7 @@ void receiver_specular_geometry() {
           "total roundtrip beyond 2Rmax is rejected");
     config.settings.max_range_m = 5.01;
     const auto within = sonar::simulate_ping(config, 0);
-    check(within.echoes.size() == 1 &&
-              within.echoes[0].in_receive_window,
+    check(within.echoes.size() == 1 && within.echoes[0].in_receive_window,
           "an arrival just inside the range window contributes to the profile");
 }
 
@@ -446,7 +501,8 @@ void specular_sampling_and_timing() {
                                         [](const auto &echo) { return echo.is_multipath(); });
         check(multi != ping.echoes.end() && multi->interaction_count == 3,
               "normal ray can return again after three wall contacts");
-        near(multi->total_path_m, 30, "higher-order arrival uses closest approach, not sphere entry");
+        near(multi->total_path_m, 30,
+             "higher-order arrival uses closest approach, not sphere entry");
         near(multi->apparent_range_m, 15, "capture radius does not shorten the apparent range");
     }
 }
@@ -585,6 +641,8 @@ int main() {
         {"invalid config and parser", invalid_config_and_parser},
         {"roughness surface model", roughness_surface_model},
         {"volume scattering", volume_scattering},
+        {"uniform water backscatter", uniform_water_backscatter},
+        {"water current advects scattering", water_current_advects_scattering},
         {"receiver specular geometry", receiver_specular_geometry},
         {"specular sampling and timing", specular_sampling_and_timing},
         {"receiver diffuse routes", receiver_diffuse_routes},

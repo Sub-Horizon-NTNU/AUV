@@ -1,0 +1,57 @@
+# Pool position estimation benchmark
+
+The 2026-12-02 run covered 23 scenarios and 69 filter evaluations. Each scenario
+uses one simulated 400-heading scan. Relaxed, Balanced and Strict process the
+same combined profiles. The batch starts from [pool.cfg](../../examples/pool.cfg)
+and varies the parameters listed in [the results CSV](pool-estimation.csv).
+Most scenarios use a level sonar in a 50 × 25 × 3 m pool. The batch varies
+position, heading, depth, pool size, horizontal current and snapshot time,
+continuous water scattering, point scatterer strength and seed, RMS wall
+roughness, reflection budget, pulse duration and range sampling.
+
+Position error is the Euclidean distance between the estimated and simulated
+pool centres in sonar-local XY. This equals the error in the sonar position
+relative to the centre. Blank error fields indicate that the filter could not
+construct a two-axis estimate. Medians cover returned estimates only, and the
+counts use all 23 scenarios.
+
+| Filter | Two-axis estimates | Within 10 cm | Missing | Errors over 1 m | Median when returned | Worst returned error |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Relaxed | 21 | 16 | 2 | 5 | 1.37 cm | 16.98 m |
+| Balanced | 20 | 19 | 3 | 1 | 1.03 cm | 15.29 m |
+| Strict | 18 | 16 | 5 | 2 | 1.23 cm | 23.56 m |
+
+- Gentle water advection from 0 to 180 s yielded about 1 cm error with Balanced.
+  Reverse flow and 100× continuous water backscatter also gave about 1 cm in
+  their respective scenarios.
+- Point-scatterer stress depended strongly on the seed. Balanced gave 1.55 cm
+  with seed 42 and no two-axis result with seed 7. Relaxed returned errors of
+  12.34 m and 8.72 m in those cases.
+- Balanced gave 1.04 cm near the corner, where Strict returned a 23.56 m error.
+  With the far wall outside the receive range, Balanced and Strict returned
+  only one axis and Relaxed returned an 8.60 m error.
+- Perfectly smooth walls gave no two-axis estimate with any preset. The
+  point-scatterer, flow, roughness and acquisition changes in the combined
+  stress case produced false positions with every preset.
+
+Balanced gave the most estimates within 10 cm in this suite. The large errors
+show why availability and outliers matter as much as median error. This is a
+deterministic set of simulated scenarios, with uncalibrated acoustic weights
+and a single frozen water snapshot per scan. Point-scatterer stress and
+perfectly smooth walls are deliberately extreme. These results describe the
+tested scenarios and do not establish field accuracy or failure rates.
+
+## Reproduce
+
+Run from `sonar simulering` with CMake and a C++17 compiler. The benchmark runs
+without raylib and writes CSV to standard output.
+
+```sh
+cmake -S . -B build-pool-benchmark -DCMAKE_BUILD_TYPE=Release -DSONAR_BUILD_BENCHMARK=ON
+cmake --build build-pool-benchmark --config Release --target sonar_pool_benchmark
+./build-pool-benchmark/sonar_pool_benchmark examples/pool.cfg
+```
+
+The recorded run used GCC 13.1 on Windows with Ninja. With that build the
+executable has the suffix `.exe`. A multi-config generator places it under
+`build-pool-benchmark/Release`.

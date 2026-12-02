@@ -17,6 +17,7 @@ namespace viewer {
 
 enum class Projection { Perspective, Top, Side };
 enum class Channel { Combined, Direct, Multipath, Volume };
+enum class SettingsTab { Pool, Scattering, Current };
 
 // Owns the immutable launch geometry and physical age of one displayed emission.
 struct EmittedFront {
@@ -39,7 +40,8 @@ struct ScanSnapshot {
     GeometricWavefront wavefront;
 };
 
-ScanSnapshot build_scan_snapshot(sonar::Config config, unsigned angle_grad, FilterStrength strength);
+ScanSnapshot build_scan_snapshot(sonar::Config config, unsigned angle_grad,
+                                 FilterStrength strength);
 
 // Owns a selected ping and all 400 stationary scan profiles. Display changes reuse the scan.
 struct Model {
@@ -61,7 +63,7 @@ struct Model {
     Channel channel{Channel::Combined};
     double gain_db{};
     double dynamic_range_db{80};
-    bool scattering_controls{};
+    SettingsTab settings_tab{SettingsTab::Pool};
     bool wavefront_mode{};
     bool all_returns{true};
     bool move_sonar_mode{};

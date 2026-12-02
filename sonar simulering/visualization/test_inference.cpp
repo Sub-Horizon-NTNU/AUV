@@ -1,4 +1,5 @@
 #include "inference.hpp"
+#include "pool_coordinates.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -264,6 +265,40 @@ void configurable_strength_and_disjoint_runs() {
     check(rejected, "invalid strength values must be rejected");
 }
 
+void olympic_pool_with_particle_clutter() {
+    sonar::Config config;
+    config.pool.length_m = 50;
+    config.pool.width_m = 25;
+    config.pose.position_m = {10, 7.5, 1.5};
+    auto &settings = config.settings;
+    settings.max_range_m = 50;
+    settings.return_model = sonar::ReturnModel::ReceiverPaths;
+    settings.surface_model = sonar::SurfaceModel::Roughness;
+    settings.surface_roughness_m = 0.00015;
+    settings.volume_scatterers = 1024;
+    settings.volume_strength = 0.005;
+    settings.water_backscatter_per_m = 1e-8;
+
+    viewer::InferenceOptions options;
+    options.set_strength(viewer::FilterStrength::Balanced);
+    options.pulse_width_m = settings.sound_speed_m_s * settings.transmit_duration_us * 0.5e-6;
+    for (double yaw : {0.0, 17.0}) {
+        config.pose.yaw_deg = yaw;
+        viewer::ScanProfiles scan;
+        for (unsigned angle = 0; angle < scan.size(); ++angle) {
+            scan[angle] = sonar::simulate_ping(config, angle).profile;
+        }
+        const auto estimate = viewer::infer_pool(scan, options);
+        const auto center = viewer::pool_coordinates(estimate).center_xy_m;
+        check(center.has_value(), "an Olympic-size pool with particle clutter needs both axes");
+        const double yaw_rad = yaw * pi / 180;
+        const double expected_x = 15 * std::cos(yaw_rad) + 5 * std::sin(yaw_rad);
+        const double expected_y = -15 * std::sin(yaw_rad) + 5 * std::cos(yaw_rad);
+        check(std::hypot((*center)[0] - expected_x, (*center)[1] - expected_y) < 0.25,
+              "a circular clutter return must not replace the far end wall");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -271,8 +306,9 @@ int main() {
         rectangle_and_opaque_channels();
         abstention_and_long_pulse();
         configurable_strength_and_disjoint_runs();
+        olympic_pool_with_particle_clutter();
         std::cout << "PASS: signal-only rectangular prior, stronger ghosts, scatter, channel-sum "
-                     "invariance, partial/empty abstention and long pulses\n";
+                     "invariance, partial/empty abstention, long pulses and large-pool clutter\n";
         return 0;
     } catch (const std::exception &failure) {
         std::cerr << "FAIL: " << failure.what() << '\n';

@@ -565,24 +565,61 @@ void inspector(Model &model, Vector2 mouse, Font font) {
               998, 410, 16, echo->in_receive_window ? muted : amber);
     } else {
         wrapped(font,
-                "No received return in this channel at this angle. Try All or another angle. A "
-                "geometric front can still propagate.",
+                model.channel == Channel::Volume &&
+                        model.config.settings.water_backscatter_per_m > 0
+                    ? "Water backscatter appears in the profile. Individual paths appear for point "
+                      "scatterers."
+                    : "No received path in this channel at this angle. Try All or another angle.",
                 998, 191, 390, 20, amber);
     }
 }
 
 void configuration(Model &model, Vector2 mouse, Font font) {
     DrawRectangleRounded({978, 457, 438, 406}, 0.04F, 4, panel);
-    label(font, "3  CONFIGURATION", 998, 475, 20);
-    if (button(font, model.scattering_controls ? "Pool >" : "Scattering >", {1232, 469, 160, 32},
-               mouse)) {
-        model.scattering_controls = !model.scattering_controls;
+    label(font, "SETTINGS", 998, 475, 20);
+    constexpr std::array tabs{SettingsTab::Pool, SettingsTab::Scattering, SettingsTab::Current};
+    constexpr std::array names{"Pool", "Scattering", "Current"};
+    for (std::size_t index = 0; index < tabs.size(); ++index) {
+        if (button(font, names[index], {1115 + 94 * static_cast<float>(index), 469, 89, 32}, mouse,
+                   model.settings_tab == tabs[index])) {
+            model.settings_tab = tabs[index];
+        }
     }
     label(font,
-          model.scattering_controls ? "Surface / water scattering approximations"
-                                    : "Apply draft together. Distances in metres.",
+          model.settings_tab == SettingsTab::Scattering ? "Surface and water scattering"
+          : model.settings_tab == SettingsTab::Current  ? "Horizontal flow in pool coordinates"
+                                                        : "Distances in metres",
           998, 505, 16, muted);
-    if (!model.scattering_controls) {
+    if (model.settings_tab == SettingsTab::Current) {
+        auto &settings = model.draft.settings;
+        const auto field = [&](const char *name, double &value, double step, double low,
+                               double high, float y) {
+            label(font, name, 998, y + 5, 17, muted);
+            if (button(font, "-", {1238, y, 30, 28}, mouse)) {
+                value = std::clamp(value - step, low, high);
+            }
+            label(font, number(value, step < 1 ? 2 : 0), 1276, y + 5, 17);
+            if (button(font, "+", {1362, y, 30, 28}, mouse)) {
+                value = std::clamp(value + step, low, high);
+            }
+        };
+        field("Flow X (m/s)", settings.water_current_x_m_s, 0.01, -1, 1, 538);
+        field("Flow Y (m/s)", settings.water_current_y_m_s, 0.01, -1, 1, 572);
+        field("Water time (s)", settings.water_time_s, 10, 0, 3600, 606);
+        if (button(font, "Gentle flow preset", {998, 650, 190, 32}, mouse)) {
+            settings.water_current_x_m_s = 0.03;
+            settings.water_current_y_m_s = 0.01;
+            settings.water_time_s = 0;
+        }
+        if (button(font, "Advance water 10 s", {1200, 650, 192, 32}, mouse)) {
+            settings.water_time_s = std::min(3600.0, settings.water_time_s + 10);
+            model.apply(model.draft, model.ping.angle_grad);
+        }
+        wrapped(font,
+                "Apply a flow at t=0, then advance water time to compare snapshots. "
+                "Use Raw / Volume to see backscatter and Coords to compare estimates.",
+                998, 700, 390, 17, muted);
+    } else if (model.settings_tab == SettingsTab::Pool) {
         struct Field {
             const char *name;
             double *value;
@@ -633,25 +670,37 @@ void configuration(Model &model, Vector2 mouse, Font font) {
         if (button(font, "+", {1362, 580, 30, 28}, mouse)) {
             settings.surface_roughness_m += 0.00005;
         }
-        if (button(font, settings.volume_scatterers ? "Particles: enabled" : "Particles: disabled",
-                   {998, 619, 394, 32}, mouse)) {
+        if (button(font,
+                   settings.volume_scatterers ? "Point-scatterer stress test: on"
+                                              : "Point-scatterer stress test: off",
+                   {998, 640, 394, 30}, mouse)) {
             settings.volume_scatterers = settings.volume_scatterers ? 0 : 1024;
         }
-        label(font, "Particle samples", 998, 668, 17, muted);
-        if (button(font, "-", {1238, 661, 30, 28}, mouse)) {
+        label(font, "Water scatter (x 1e-8 / m)", 998, 612, 17, muted);
+        if (button(font, "-", {1238, 606, 30, 28}, mouse)) {
+            const double next = settings.water_backscatter_per_m - 1e-8;
+            settings.water_backscatter_per_m = next > 1e-14 ? next : 0;
+        }
+        label(font, number(settings.water_backscatter_per_m / 1e-8, 1), 1276, 612, 17);
+        if (button(font, "+", {1362, 606, 30, 28}, mouse)) {
+            settings.water_backscatter_per_m =
+                std::min(1.0, settings.water_backscatter_per_m + 1e-8);
+        }
+        label(font, "Particle samples", 998, 685, 17, muted);
+        if (button(font, "-", {1238, 678, 30, 28}, mouse)) {
             settings.volume_scatterers =
                 settings.volume_scatterers > 256 ? settings.volume_scatterers - 256 : 0;
         }
-        label(font, std::to_string(settings.volume_scatterers), 1276, 668, 17);
-        if (button(font, "+", {1362, 661, 30, 28}, mouse)) {
+        label(font, std::to_string(settings.volume_scatterers), 1276, 685, 17);
+        if (button(font, "+", {1362, 678, 30, 28}, mouse)) {
             settings.volume_scatterers = std::min(4096U, settings.volume_scatterers + 256);
         }
-        label(font, "Particle strength (relative)", 998, 710, 16, muted);
-        if (button(font, "-", {1238, 703, 30, 28}, mouse)) {
+        label(font, "Particle strength (relative)", 998, 719, 16, muted);
+        if (button(font, "-", {1238, 712, 30, 28}, mouse)) {
             settings.volume_strength = std::max(0.0, settings.volume_strength - 0.001);
         }
-        label(font, number(settings.volume_strength, 3), 1276, 710, 17);
-        if (button(font, "+", {1362, 703, 30, 28}, mouse)) {
+        label(font, number(settings.volume_strength, 3), 1276, 719, 17);
+        if (button(font, "+", {1362, 712, 30, 28}, mouse)) {
             settings.volume_strength = std::min(1.0, settings.volume_strength + 0.001);
         }
         if (button(font,
@@ -740,7 +789,7 @@ void sonar_panel(Model &model, Texture2D texture, Vector2 mouse, Font font) {
             }
         }
     } else {
-        const char *names[]{"All", "Direct", "Multipath", "Particles"};
+        const char *names[]{"All", "Direct", "Multipath", "Volume"};
         for (unsigned index = 0; index < 4; ++index) {
             const auto channel = static_cast<Channel>(index);
             if (button(font, names[index], {504 + static_cast<float>(index) * 110, 122, 104, 28},
@@ -1100,6 +1149,9 @@ void draw_interface(Model &model, RenderTexture2D world, Texture2D sonar_image, 
     }
     EndScissorMode();
     text_at(model.move_sonar_mode ? "Drag TX / RX; release recalculates the scan"
+            : !model.wavefront_mode && model.channel == Channel::Volume &&
+                    model.config.settings.water_backscatter_per_m > 0 && model.received_count() == 0
+                ? "Water backscatter is visible in the profile"
             : !model.wavefront_mode && model.received_count() == 0
                 ? "No returns: try Wavefront or another angle"
             : model.wavefront_mode ? "Cyan: incident / Amber: reflected"

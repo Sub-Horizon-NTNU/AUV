@@ -20,7 +20,7 @@ void print_help() {
                  "  --help           Show this help\n\n"
                  "Outputs: echoes.csv, paths.csv, profiles.csv. Existing files are preserved.\n"
                  "Model: selectable reciprocal or receiver-gated surface paths, plus optional "
-                 "single-particle returns; relative energy.\n"
+                 "point returns and uniform water backscatter; relative energy.\n"
                  "Defaults are illustrative, not measured pool dimensions or calibration.\n"
                  "No raylib GUI, AUV dynamics, IMU or DVL simulation in this step.\n";
 }
@@ -100,7 +100,7 @@ int main(int argc, char **argv) {
                     ? "receiver_paths (effective aperture + diffuse image paths)"
                     : "reciprocal (constructed reversed paths)")
             << ".\n"
-            << "Echo energy is relative; bounded surface routes and optional sparse particles.\n";
+            << "Echo energy is relative; bounded surface routes and optional volume scattering.\n";
         return 0;
     } catch (const std::exception &error) {
         std::cerr << "sonar_sim: " << error.what() << "\nUse --help for usage.\n";
