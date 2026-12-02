@@ -141,6 +141,8 @@ Første demonstrasjon: gå mot sone, søk, bekreft ett mål, still inn og stopp 
 
 ## Tilhørende materiale
 
+- [Eksisterende forskning](EKSISTERENDE_FORSKNING.md) oppsummerer relevante arbeider, fordeler, begrensninger og PDF-kilder.
+
 - [Vision-dokumentasjon](../../../vision/README.md) i AUV-repositoriet.
 - `lag_visualiseringer.py` regenererer PNG- og SVG-illustrasjonene med NumPy og Matplotlib.
 - Illustrasjonene viser idé og datastrøm, ikke en ferdig simulator eller implementasjon av autonomien.
