@@ -129,6 +129,42 @@ These results establish a baseline, not a positioning improvement. Next,
 compare consecutive waypoint scans and score the persistent candidates against
 known obstacle geometry.
 
+## Figure-eight with current and nine boxes
+
+The live-test log confirmed a 50 × 25 m pool, nine boxes with one moving,
+Balanced, a 90% object threshold, and box and receiver seeds of 42. Receiver
+speckle was 0.65 and mean noise per bin was 1 × 10⁻¹⁴. The log did not record
+the water current or water time. The repeat used `examples/pool.cfg`, a level
+sonar at 1.5 m depth and the viewer's gentle-flow preset (0.03 m/s X,
+0.01 m/s Y, fixed water time of 0 s).
+
+The repeat started with a fresh object tracker at the pool centre and used
+the viewer model without rendering. It recorded the initial scan, then
+advanced one figure-eight loop in 120 steps of 0.2 s, waiting for each scan
+job before advancing. Nine waypoints were skipped by scene validation. The
+original recording started mid-route at a different moving-box phase, so the
+two runs are comparable scenarios with different starting conditions.
+
+| Metric | Original live run | One-loop repeat |
+| --- | ---: | ---: |
+| Two-axis fixes | 108/145 (74.5%) | 86/112 (76.8%) |
+| Position within 10 cm | 90/145 (62.1%) | 76/112 (67.9%) |
+| Rejected position jumps | 6 | 4 |
+| Mean position error | 5.6 cm | 5.1 cm |
+| Worst position error | 30.8 cm | 24.2 cm |
+| Position P90 | 13.4 cm | 11.7 cm |
+| Boxes matched | 439/1305 (33.6%) | 285/1008 (28.3%) |
+| Boxes within 1 m of centre | 58/1305 (4.4%) | 8/1008 (0.8%) |
+| Mean matched box error | 1.39 m | 1.53 m |
+| Matched box P90 | 1.90 m | 1.90 m |
+
+Position error statistics use accepted fixes. Box rates use all nine boxes
+per recorded scan; visible remembered tracks can contribute to matches.
+Both runs produced a position in roughly three quarters of scans, and
+accurate box localisation was uncommon. The difference in box rates cannot
+isolate the effect of current because starting phase and track history also
+differed. Both runs used synthetic sonar data.
+
 ## Reproduce
 
 Run from `sonar simulering` with CMake and a C++17 compiler. The benchmark runs
