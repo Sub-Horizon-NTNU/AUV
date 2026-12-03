@@ -85,20 +85,26 @@ Config read_config(std::istream &input) {
         {"frequency_hz", &config.settings.frequency_hz},
         {"surface_roughness_m", &config.settings.surface_roughness_m},
         {"volume_strength", &config.settings.volume_strength},
+        {"speckle_strength", &config.settings.speckle_strength},
+        {"receiver_noise_mean", &config.settings.receiver_noise_mean},
         {"water_backscatter_per_m", &config.settings.water_backscatter_per_m},
         {"water_current_x_m_s", &config.settings.water_current_x_m_s},
         {"water_current_y_m_s", &config.settings.water_current_y_m_s},
         {"water_time_s", &config.settings.water_time_s},
+        {"obstacle_time_s", &config.obstacle_time_s},
         {"receiver_radius_m", &config.settings.receiver_radius_m},
     };
     const std::map<std::string, unsigned *> counts{
         {"obstacle_count", &config.obstacle_count},
+        {"moving_obstacle_count", &config.moving_obstacle_count},
+        {"obstacle_seed", &config.obstacle_seed},
         {"horizontal_rays", &config.settings.horizontal_rays},
         {"vertical_rays", &config.settings.vertical_rays},
         {"max_outward_hits", &config.settings.max_outward_hits},
         {"range_samples", &config.settings.range_samples},
         {"volume_scatterers", &config.settings.volume_scatterers},
         {"volume_seed", &config.settings.volume_seed},
+        {"receiver_seed", &config.settings.receiver_seed},
         {"return_reflections", &config.settings.return_reflections},
     };
 
@@ -195,7 +201,7 @@ void write_csv(const Config &config, unsigned angle_grad, bool full_scan,
               "arrival_elevation_deg\n";
     paths << "ping_id,echo_id,vertex_id,x_m,y_m,z_m,surface_mask,surfaces,vertex_kind\n";
     profiles << "ping_id,angle_grad,bin_index,center_range_m,direct_intensity,"
-                "multipath_intensity,total_intensity,volume_intensity\n";
+                "multipath_intensity,total_intensity,volume_intensity,receiver_noise\n";
 
     const unsigned ping_count = full_scan ? 400U : 1U;
     for (unsigned ping_id = 0; ping_id < ping_count; ++ping_id) {
@@ -237,8 +243,8 @@ void write_csv(const Config &config, unsigned angle_grad, bool full_scan,
             profiles << ping_id << ',' << ping.angle_grad << ',' << index << ','
                      << bin.center_range_m << ',' << bin.direct_intensity << ','
                      << bin.multipath_intensity << ','
-                     << bin.direct_intensity + bin.multipath_intensity + bin.volume_intensity << ','
-                     << bin.volume_intensity << '\n';
+                     << bin.combined_intensity() << ','
+                     << bin.volume_intensity << ',' << bin.receiver_noise << '\n';
         }
     }
     echoes.close();

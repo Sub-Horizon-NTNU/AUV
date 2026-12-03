@@ -21,6 +21,8 @@ Tool paths, generated VS Code settings, build caches and exported data are local
 - Merge `cf95e33` combines the direct-return changes and handoff notes with the Display drawer and background route scans. The merged Windows viewer build passed 7/7 CTest and rendered a 1000×700 route smoke test with a new scan. Route calculations run on the CPU, and the render thread installs completed stationary snapshots.
 - [Numerical method and performance follow-ups](SONAR-FOLLOWUPS.md) records the comparison with published simulators and a path beyond the box model.
 
+- For obstacle work, use the [known-size benchmark](../sonar%20simulering/docs/benchmarks/README.md#known-size-comparison) and the [live test menu](../sonar%20simulering/README.md#live-tests). The viewer can record local CSV summaries while running a route. Keep those files outside Git.
+
 ## Record a handoff
 
 When pausing work, leave enough information to resume: the branch or commit, the last useful result, the next concrete action and any blocker. Mention local-only files if another PC needs their contents. Keep incomplete tasks open in the to-do list and record a result or commit when closing them.

@@ -241,6 +241,56 @@ void invalid_config_and_parser() {
     }
 }
 
+void receiver_effects() {
+    auto config = single_ray();
+    const auto clean = sonar::simulate_ping(config, 0);
+    config.settings.speckle_strength = 0.65;
+    const auto speckled = sonar::simulate_ping(config, 0);
+    check(speckled.echoes.size() == clean.echoes.size(),
+          "receiver effects do not add geometric echoes");
+    near(speckled.echoes.front().travel_time_s, clean.echoes.front().travel_time_s,
+         "receiver effects preserve echo arrival times");
+    config.settings.receiver_noise_mean = 1e-8;
+    const auto noisy = sonar::simulate_ping(config, 0);
+    const auto repeated = sonar::simulate_ping(config, 0);
+    ++config.settings.receiver_seed;
+    const auto reseeded = sonar::simulate_ping(config, 0);
+
+    bool changed_echo = false;
+    unsigned noise_only_bins = 0;
+    bool changed_noise = false;
+    for (std::size_t i = 0; i < clean.profile.size(); ++i) {
+        const auto &a = clean.profile[i];
+        const auto &b = speckled.profile[i];
+        const auto &c = noisy.profile[i];
+        check(b.receiver_noise == 0 && c.direct_intensity == b.direct_intensity &&
+                  c.multipath_intensity == b.multipath_intensity &&
+                  c.volume_intensity == b.volume_intensity,
+              "additive noise is separate from the scattering channels");
+        check(c.receiver_noise == repeated.profile[i].receiver_noise &&
+                  c.combined_intensity() == repeated.profile[i].combined_intensity(),
+              "same seed and scene reproduce the complete received signal");
+        if (a.combined_intensity() == 0) {
+            check(b.combined_intensity() == 0, "speckle by itself leaves empty bins empty");
+            noise_only_bins += c.receiver_noise > 0 ? 1U : 0U;
+        } else {
+            changed_echo = changed_echo || a.combined_intensity() != b.combined_intensity();
+        }
+        if (a.center_range_m < sonar::minimum_range_m) {
+            check(c.receiver_noise == 0, "receiver noise respects the disabled receive window");
+        }
+        changed_noise = changed_noise || c.receiver_noise != reseeded.profile[i].receiver_noise;
+    }
+    check(changed_echo && noise_only_bins > 0 && changed_noise,
+          "speckle modulates echoes, noise fills empty bins and a new seed changes the signal");
+
+    std::istringstream input("speckle_strength=0.65\nreceiver_noise_mean=1e-14\nreceiver_seed=83\n");
+    const auto parsed = sonar::read_config(input);
+    check(parsed.settings.speckle_strength == 0.65 && parsed.settings.receiver_noise_mean == 1e-14 &&
+              parsed.settings.receiver_seed == 83,
+          "receiver effect settings round trip through the config parser");
+}
+
 void roughness_surface_model() {
     auto config = single_ray();
     config.settings.surface_model = sonar::SurfaceModel::Roughness;
@@ -330,6 +380,25 @@ void obstacle_echo_and_shadow() {
     check(std::all_of(blocked.echoes.begin(), blocked.echoes.end(),
                       [](const auto &echo) { return echo.path[1].obstacle_id == 1; }),
           "the wall behind the box is shadowed");
+    auto moving = config;
+    moving.obstacle_count = 15;
+    moving.moving_obstacle_count = 2;
+    const auto start_boxes = sonar::obstacle_boxes(moving);
+    check(start_boxes.size() == 15, "all fifteen boxes are available");
+    moving.obstacle_time_s = 2;
+    const auto later_boxes = sonar::obstacle_boxes(moving);
+    const auto repeated = sonar::obstacle_boxes(moving);
+    check(sonar::length(later_boxes[0].min_m - start_boxes[0].min_m) > 1e-6,
+          "moving boxes change with snapshot time");
+    near(sonar::length(later_boxes[0].min_m - repeated[0].min_m), 0,
+         "seed and time reproduce a moving box");
+    near(sonar::length(later_boxes[2].min_m - start_boxes[2].min_m), 0,
+         "static boxes do not move");
+    for (const auto &box : later_boxes) {
+        check(box.min_m.x > 0 && box.min_m.y > 0 && box.max_m.x < moving.pool.length_m &&
+                  box.max_m.y < moving.pool.width_m,
+              "moving boxes stay within pool boundaries");
+    }
     config.obstacle_count = 0;
     const auto clear = sonar::simulate_ping(config, 0);
     check(!clear.echoes.empty() && clear.echoes.front().path[1].obstacle_id == 0,
@@ -663,6 +732,7 @@ int main() {
         {"corner and closed paths", corner_and_closed_paths},
         {"coefficient boundaries", coefficient_boundaries},
         {"invalid config and parser", invalid_config_and_parser},
+        {"receiver effects", receiver_effects},
         {"roughness surface model", roughness_surface_model},
         {"volume scattering", volume_scattering},
         {"uniform water backscatter", uniform_water_backscatter},

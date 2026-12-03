@@ -40,8 +40,20 @@ struct ObstacleBox {
     Vec3 max_m;
 };
 
+// Shared by echo tracing and the diagnostic wavefront. Direction is a unit vector.
+struct RayContact {
+    Vec3 position_m;
+    double distance_m{};
+    std::uint8_t mask{};
+    Surface primary{};
+    unsigned obstacle_id{};
+};
+RayContact next_contact(Vec3 origin, Vec3 direction, const Pool &pool,
+                        const std::vector<ObstacleBox> &boxes);
+bool obstacle_blocks_segment(const std::vector<ObstacleBox> &boxes, Vec3 start, Vec3 end);
+
 inline constexpr double obstacle_reflection = 0.65;
-std::array<ObstacleBox, 6> obstacle_boxes(const Pool &pool);
+inline constexpr unsigned max_obstacles = 15;
 
 struct Pose {
     // Right-handed pool frame: x/y horizontal, z up; floor z=0, surface z=depth_m.
@@ -85,6 +97,9 @@ struct Settings {
     double water_current_x_m_s{};
     double water_current_y_m_s{};
     double water_time_s{};
+    double speckle_strength{}; // Blend between unit gain and correlated intensity fluctuations.
+    double receiver_noise_mean{}; // Additive mean in relative energy per bin.
+    unsigned receiver_seed{42};
     ReturnModel return_model{ReturnModel::Reciprocal};
     // Effective geometric capture aperture, NOT a measured Ping360 transducer radius.
     double receiver_radius_m{0.05};
@@ -109,7 +124,10 @@ struct Config {
     Pool pool;
     Pose pose;
     Settings settings;
-    unsigned obstacle_count{}; // Presets: 0, 3 or 6 submerged boxes.
+    unsigned obstacle_count{};
+    unsigned moving_obstacle_count{}; // First N boxes follow seeded paths.
+    unsigned obstacle_seed{42};
+    double obstacle_time_s{};
 };
 
 inline constexpr double horizontal_beam_width_deg = 2.0;
@@ -119,12 +137,14 @@ inline constexpr double minimum_range_m = 0.75;
 /// Throws std::invalid_argument for non-finite values or unsupported bounds.
 void validate(const Config &config);
 
+std::vector<ObstacleBox> obstacle_boxes(const Config &config);
+
 struct PathVertex {
     Vec3 position_m;
     // Bit i marks Surface i. Zero marks the transmitter/receiver; ties mark all hit planes.
     std::uint8_t surface_mask{};
     bool volume_scatter{};  // With mask zero, distinguishes a particle from the sonar endpoints.
-    unsigned obstacle_id{}; // 0 for pool faces, otherwise one-based preset box index.
+    unsigned obstacle_id{}; // 0 for pool faces, otherwise one-based box index.
 };
 
 struct Echo {
@@ -163,6 +183,11 @@ struct RangeBin {
     double direct_intensity{};
     double multipath_intensity{};
     double volume_intensity{};
+    double receiver_noise{};
+
+    double combined_intensity() const {
+        return direct_intensity + multipath_intensity + volume_intensity + receiver_noise;
+    }
 };
 
 struct Ping {

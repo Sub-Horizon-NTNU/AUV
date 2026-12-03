@@ -61,13 +61,7 @@ Vec3 rotate(Vec3 direction, const Pose &pose) {
             std::sin(yaw) * pitched.x + std::cos(yaw) * pitched.y, pitched.z};
 }
 
-struct Hit {
-    Vec3 position_m;
-    double distance_m{};
-    std::uint8_t mask{};
-    Surface primary{};
-    unsigned obstacle_id{};
-};
+using Hit = RayContact;
 
 Hit pool_hit(Vec3 origin, Vec3 direction, const Pool &pool) {
     const std::array<double, 3> dimensions{pool.length_m, pool.width_m, pool.depth_m};
@@ -138,11 +132,13 @@ Hit obstacle_hit(Vec3 origin, Vec3 direction, const ObstacleBox &box, unsigned i
             static_cast<Surface>(face), id};
 }
 
-Hit next_hit(Vec3 origin, Vec3 direction, const Config &config) {
-    auto nearest = pool_hit(origin, direction, config.pool);
-    if (config.obstacle_count > 0) {
-        const auto boxes = obstacle_boxes(config.pool);
-        for (unsigned index = 0; index < config.obstacle_count; ++index) {
+} // namespace
+
+RayContact next_contact(Vec3 origin, Vec3 direction, const Pool &pool,
+                        const std::vector<ObstacleBox> &boxes) {
+    auto nearest = pool_hit(origin, direction, pool);
+    if (!boxes.empty()) {
+        for (unsigned index = 0; index < boxes.size(); ++index) {
             const auto hit = obstacle_hit(origin, direction, boxes[index], index + 1);
             if (hit.distance_m < nearest.distance_m) {
                 nearest = hit;
@@ -152,8 +148,8 @@ Hit next_hit(Vec3 origin, Vec3 direction, const Config &config) {
     return nearest;
 }
 
-bool obstacle_blocks(const Config &config, Vec3 start, Vec3 end) {
-    if (config.obstacle_count == 0) {
+bool obstacle_blocks_segment(const std::vector<ObstacleBox> &boxes, Vec3 start, Vec3 end) {
+    if (boxes.empty()) {
         return false;
     }
     const auto delta = end - start;
@@ -162,14 +158,15 @@ bool obstacle_blocks(const Config &config, Vec3 start, Vec3 end) {
         return false;
     }
     const auto direction = delta * (1 / distance);
-    const auto boxes = obstacle_boxes(config.pool);
-    for (unsigned index = 0; index < config.obstacle_count; ++index) {
+    for (unsigned index = 0; index < boxes.size(); ++index) {
         if (obstacle_hit(start, direction, boxes[index], index + 1).distance_m < distance - 1e-9) {
             return true;
         }
     }
     return false;
 }
+
+namespace {
 
 double reflection_coefficient(Surface surface, const Pool &pool) {
     if (surface == Surface::Floor) {
@@ -219,7 +216,8 @@ void accumulate_profile(const Config &config, const Echo &echo, std::vector<Rang
     }
 }
 
-void trace_ray(const Config &config, Vec3 direction, unsigned ray_id, double azimuth_deg,
+void trace_ray(const Config &config, const std::vector<ObstacleBox> &boxes,
+               Vec3 direction, unsigned ray_id, double azimuth_deg,
                double elevation_deg, double ray_weight, Ping &ping) {
     std::vector<PathVertex> outward_path{{config.pose.position_m, 0}};
     Vec3 current = config.pose.position_m;
@@ -227,7 +225,7 @@ void trace_ray(const Config &config, Vec3 direction, unsigned ray_id, double azi
     double specular_energy = 1.0;
 
     for (unsigned hit_index = 1; hit_index <= config.settings.max_outward_hits; ++hit_index) {
-        const Hit hit = next_hit(current, direction, config);
+        const Hit hit = next_contact(current, direction, config.pool, boxes);
         outward_distance += hit.distance_m;
         if (outward_distance > config.settings.max_range_m) {
             break;
@@ -359,7 +357,7 @@ void receive_path(const Config &config, Ping &ping, std::vector<PathVertex> path
 
 // A flat wall's monostatic specular path is normal to the wall. Evaluate it
 // independently of the angular grid used for diffuse and higher-order returns.
-void receive_single_wall_specular(const Config &config, Ping &ping) {
+void receive_single_wall_specular(const Config &config, const std::vector<ObstacleBox> &boxes, Ping &ping) {
     const auto receiver = config.pose.position_m;
     const double fan_solid_angle = horizontal_beam_width_deg * degrees_to_radians * 2 *
                                    std::sin(vertical_beam_width_deg * degrees_to_radians / 2);
@@ -369,7 +367,7 @@ void receive_single_wall_specular(const Config &config, Ping &ping) {
         if (!receiver_beam(direction, config, ping.angle_grad)) {
             continue;
         }
-        const auto hit = next_hit(receiver, direction, config);
+        const auto hit = next_contact(receiver, direction, config.pool, boxes);
         const double total_m = 2 * hit.distance_m;
         if (total_m > 2 * config.settings.max_range_m) {
             continue;
@@ -425,7 +423,8 @@ bool image_connection(Vec3 scatter, unsigned face, const Config &config, Vec3 &c
     return true;
 }
 
-void diffuse_connections(const Config &config, unsigned angle_grad, const Hit &hit, Vec3 incoming,
+void diffuse_connections(const Config &config, const std::vector<ObstacleBox> &boxes,
+                         unsigned angle_grad, const Hit &hit, Vec3 incoming,
                          const std::vector<PathVertex> &prefix, unsigned ray_id, double azimuth_deg,
                          double elevation_deg, double outbound_m, double survival,
                          double ray_weight, Ping &ping) {
@@ -443,24 +442,27 @@ void diffuse_connections(const Config &config, unsigned angle_grad, const Hit &h
     const auto receiver = config.pose.position_m;
     const auto connect = [&](bool reflected, unsigned face) {
         Vec3 contact{};
-        if (reflected && (!image_connection(hit.position_m, face, config, contact) ||
-                          outward_hits + 1 > config.settings.max_outward_hits)) {
+        if (reflected && !image_connection(hit.position_m, face, config, contact)) {
             return;
         }
         const Vec3 first_target = reflected ? contact : receiver;
         const auto first_delta = first_target - hit.position_m;
         const double first_length = length(first_delta);
-        if (first_length <= 1e-10 || obstacle_blocks(config, hit.position_m, first_target) ||
-            (reflected && obstacle_blocks(config, contact, receiver))) {
+        if (first_length <= 1e-10) {
             return;
         }
         const Vec3 departure = first_delta * (1 / first_length);
         const double mu_out = (hit.obstacle_id ? 1 : -1) * dot(departure, normal);
         const auto arrival_source = reflected ? contact : hit.position_m;
-        if (mu_out <= 0 || !receiver_beam(arrival_source - receiver, config, angle_grad)) {
+        if (mu_out <= 0 || !receiver_beam(arrival_source - receiver, config, angle_grad) ||
+            obstacle_blocks_segment(boxes, hit.position_m, first_target) ||
+            (reflected && obstacle_blocks_segment(boxes, contact, receiver))) {
             return;
         }
         const double return_m = first_length + (reflected ? length(receiver - contact) : 0);
+        if (outbound_m + return_m > 2 * config.settings.max_range_m) {
+            return;
+        }
         double return_survival = 1;
         if (reflected) {
             const double incidence = std::abs(dot(departure, face_normal(face)));
@@ -485,7 +487,7 @@ void diffuse_connections(const Config &config, unsigned angle_grad, const Hit &h
                      energy, ReturnKind::DiffuseReceiver);
     };
     connect(false, 0);
-    if (config.settings.return_reflections) {
+    if (config.settings.return_reflections && outward_hits < config.settings.max_outward_hits) {
         for (unsigned face = 0; face < 6; ++face) {
             if (hit.obstacle_id || !(hit.mask & (1U << face))) {
                 connect(true, face);
@@ -494,7 +496,8 @@ void diffuse_connections(const Config &config, unsigned angle_grad, const Hit &h
     }
 }
 
-void trace_receiver_ray(const Config &config, Vec3 direction, unsigned ray_id, double azimuth_deg,
+void trace_receiver_ray(const Config &config, const std::vector<ObstacleBox> &boxes,
+                        Vec3 direction, unsigned ray_id, double azimuth_deg,
                         double elevation_deg, double ray_weight, Ping &ping) {
     std::vector<PathVertex> path{{config.pose.position_m, 0}};
     Vec3 current = config.pose.position_m;
@@ -502,7 +505,7 @@ void trace_receiver_ray(const Config &config, Vec3 direction, unsigned ray_id, d
     double survival = 1;
     unsigned hits = 0;
     while (hits <= config.settings.max_outward_hits && traveled < 2 * config.settings.max_range_m) {
-        const auto hit = next_hit(current, direction, config);
+        const auto hit = next_contact(current, direction, config.pool, boxes);
         const double available =
             std::min(hit.distance_m, 2 * config.settings.max_range_m - traveled);
         if (hits > 1) {
@@ -530,7 +533,7 @@ void trace_receiver_ray(const Config &config, Vec3 direction, unsigned ray_id, d
         traveled += hit.distance_m;
         ++hits;
         path.push_back({hit.position_m, hit.mask, false, hit.obstacle_id});
-        diffuse_connections(config, ping.angle_grad, hit, direction, path, ray_id, azimuth_deg,
+        diffuse_connections(config, boxes, ping.angle_grad, hit, direction, path, ray_id, azimuth_deg,
                             elevation_deg, traveled, survival, ray_weight, ping);
         for (unsigned face = 0; face < 6; ++face) {
             if (hit.mask & (1U << face)) {
@@ -547,7 +550,8 @@ void trace_receiver_ray(const Config &config, Vec3 direction, unsigned ray_id, d
     }
 }
 
-void scatter_volume(const Config &config, unsigned angle_grad, Ping &ping) {
+void scatter_volume(const Config &config, const std::vector<ObstacleBox> &boxes,
+                    unsigned angle_grad, Ping &ping) {
     if (config.settings.volume_scatterers == 0 || config.settings.volume_strength == 0.0) {
         return;
     }
@@ -559,8 +563,7 @@ void scatter_volume(const Config &config, unsigned angle_grad, Ping &ping) {
     for (std::size_t index = 0; index < points.size(); ++index) {
         const auto delta = points[index] - config.pose.position_m;
         const double range = length(delta);
-        if (range < minimum_range_m || range >= config.settings.max_range_m ||
-            obstacle_blocks(config, config.pose.position_m, points[index])) {
+        if (range < minimum_range_m || range >= config.settings.max_range_m) {
             continue;
         }
         const Vec3 local{dot(delta, basis_x), dot(delta, basis_y), dot(delta, basis_z)};
@@ -569,7 +572,8 @@ void scatter_volume(const Config &config, unsigned angle_grad, Ping &ping) {
             std::atan2(local.z, std::hypot(local.x, local.y)) / degrees_to_radians;
         const double difference = std::remainder(azimuth - angle_grad * 0.9, 360.0);
         if (std::abs(difference) > horizontal_beam_width_deg / 2 ||
-            std::abs(elevation) > vertical_beam_width_deg / 2) {
+            std::abs(elevation) > vertical_beam_width_deg / 2 ||
+            obstacle_blocks_segment(boxes, config.pose.position_m, points[index])) {
             continue;
         }
         // Unit top-hat TX/RX gain inside the finite beam, independent of ray quadrature.
@@ -595,6 +599,58 @@ void scatter_volume(const Config &config, unsigned angle_grad, Ping &ping) {
                   static_cast<unsigned>(index)};
         accumulate_profile(config, echo, ping.profile);
         ping.echoes.push_back(std::move(echo));
+    }
+}
+
+std::uint64_t mix_receiver_key(std::uint64_t value) {
+    value ^= value >> 30;
+    value *= 0xbf58476d1ce4e5b9ULL;
+    value ^= value >> 27;
+    value *= 0x94d049bb133111ebULL;
+    return value ^ (value >> 31);
+}
+
+double unit_exponential(std::uint64_t key) {
+    constexpr double inverse_52_bits = 1.0 / 4503599627370496.0;
+    const double unit = (static_cast<double>(mix_receiver_key(key) >> 12) + 0.5) * inverse_52_bits;
+    return -std::log(unit);
+}
+
+void apply_receiver_effects(const Config &config, Ping &ping) {
+    const auto &settings = config.settings;
+    if (settings.speckle_strength == 0 && settings.receiver_noise_mean == 0) {
+        return;
+    }
+    // Hold the realization when the same scene is rerun or a cached heading is selected.
+    // A new centimetre-scale pose or 0.01 s scene time changes the realization.
+    std::uint64_t scene_key = mix_receiver_key(settings.receiver_seed + 0x9e3779b97f4a7c15ULL);
+    for (const double value : {config.pose.position_m.x, config.pose.position_m.y,
+                               config.pose.position_m.z, config.obstacle_time_s, settings.water_time_s}) {
+        scene_key = mix_receiver_key(scene_key ^ static_cast<std::uint64_t>(std::llround(100 * value)));
+    }
+    const auto sample = [&](unsigned heading, std::size_t bin, std::uint64_t salt) {
+        return unit_exponential(scene_key ^ salt ^
+                                (0x9e3779b97f4a7c15ULL * (1 + heading * 2048ULL + bin)));
+    };
+    const unsigned heading = ping.angle_grad;
+    for (std::size_t i = 0; i < ping.profile.size(); ++i) {
+        auto &bin = ping.profile[i];
+        if (settings.speckle_strength > 0 && (bin.direct_intensity > 0 || bin.multipath_intensity > 0)) {
+            // A unit-mean field with short correlation across the circular scan and
+            // range bins. This modulates signal power without simulating wave phase.
+            const double center = sample(heading, i, 0);
+            const double field = 0.5 * center + 0.125 * (
+                sample((heading + 399) % 400, i, 0) + sample((heading + 1) % 400, i, 0) +
+                sample(heading, i == 0 ? i : i - 1, 0) +
+                sample(heading, std::min(i + 1, ping.profile.size() - 1), 0));
+            const double gain = 1 + settings.speckle_strength * (field - 1);
+            bin.direct_intensity *= gain;
+            bin.multipath_intensity *= gain;
+        }
+        if (settings.receiver_noise_mean > 0 && bin.center_range_m >= minimum_range_m) {
+            bin.receiver_noise = settings.receiver_noise_mean *
+                                 sample(heading, i, 0xd1b54a32d192ed03ULL);
+        }
     }
 }
 
@@ -692,16 +748,43 @@ const char *return_kind_name(ReturnKind kind) {
     return "unknown";
 }
 
-std::array<ObstacleBox, 6> obstacle_boxes(const Pool &pool) {
-    const auto box = [&](Vec3 lo, Vec3 hi) {
-        const auto scale = [&](Vec3 p) {
-            return Vec3{p.x * pool.length_m, p.y * pool.width_m, p.z * pool.depth_m};
-        };
-        return ObstacleBox{scale(lo), scale(hi)};
+std::vector<ObstacleBox> obstacle_boxes(const Config &config) {
+    // The original six layouts are fixed for reproducible benchmark controls.
+    constexpr std::array<ObstacleBox, max_obstacles> layout{{
+        {{.30, .44, .12}, {.37, .56, .82}}, {{.57, .62, .20}, {.65, .72, .72}},
+        {{.66, .29, .10}, {.73, .39, .93}}, {{.40, .63, .16}, {.46, .73, .67}},
+        {{.49, .24, .23}, {.56, .34, .88}}, {{.37, .26, .15}, {.44, .36, .75}},
+        {{.13, .10, .12}, {.19, .19, .76}}, {{.32, .10, .24}, {.38, .19, .88}},
+        {{.53, .10, .14}, {.59, .19, .80}}, {{.77, .10, .21}, {.83, .19, .91}},
+        {{.12, .82, .16}, {.18, .91, .80}}, {{.28, .82, .10}, {.34, .91, .74}},
+        {{.45, .82, .18}, {.51, .91, .93}}, {{.64, .82, .24}, {.70, .91, .66}},
+        {{.82, .82, .13}, {.88, .91, .85}},
+    }};
+    const auto scale = [&](Vec3 point) {
+        return Vec3{point.x * config.pool.length_m, point.y * config.pool.width_m,
+                    point.z * config.pool.depth_m};
     };
-    return {box({.30, .44, .12}, {.37, .56, .82}), box({.57, .62, .20}, {.65, .72, .72}),
-            box({.66, .29, .10}, {.73, .39, .93}), box({.40, .63, .16}, {.46, .73, .67}),
-            box({.49, .24, .23}, {.56, .34, .88}), box({.37, .26, .15}, {.44, .36, .75})};
+    std::vector<ObstacleBox> boxes;
+    const auto count = std::min(config.obstacle_count, max_obstacles);
+    boxes.reserve(count);
+    if (count == 0) {
+        return boxes;
+    }
+    std::mt19937 rng(config.obstacle_seed);
+    const auto unit = [&] { return static_cast<double>(rng()) / 4294967296.0; };
+    for (unsigned index = 0; index < count; ++index) {
+        Vec3 shift{};
+        if (index < config.moving_obstacle_count) {
+            const auto drift = [&] {
+                const double phase = 2 * pi * unit();
+                const double frequency = 0.2 + 0.6 * unit();
+                return .024 * std::sin(phase + frequency * config.obstacle_time_s);
+            };
+            shift = {drift(), drift(), 0};
+        }
+        boxes.push_back({scale(layout[index].min_m + shift), scale(layout[index].max_m + shift)});
+    }
+    return boxes;
 }
 
 void validate(const Config &config) {
@@ -745,6 +828,8 @@ void validate(const Config &config) {
     require_count(config.settings.volume_scatterers, 0, 4096, "volume_scatterers");
     require_range(config.settings.volume_strength, 0, 1, "volume_strength");
     require_range(config.settings.water_backscatter_per_m, 0, 1, "water_backscatter_per_m");
+    require_range(config.settings.speckle_strength, 0, 1, "speckle_strength");
+    require_range(config.settings.receiver_noise_mean, 0, 1, "receiver_noise_mean");
     require_range(config.settings.water_current_x_m_s, -1, 1, "water_current_x_m_s");
     require_range(config.settings.water_current_y_m_s, -1, 1, "water_current_y_m_s");
     require_range(config.settings.water_time_s, 0, 3600, "water_time_s");
@@ -753,12 +838,12 @@ void validate(const Config &config) {
         throw std::invalid_argument("unsupported return_model");
     }
     require_range(config.settings.receiver_radius_m, 0.0001, 0.5, "receiver_radius_m");
-    if (config.obstacle_count != 0 && config.obstacle_count != 3 && config.obstacle_count != 6) {
-        throw std::invalid_argument("obstacle_count must be 0, 3 or 6");
-    }
+    require_count(config.obstacle_count, 0, max_obstacles, "obstacle_count");
+    require_count(config.moving_obstacle_count, 0, config.obstacle_count, "moving_obstacle_count");
+    require_range(config.obstacle_time_s, 0, 86400, "obstacle_time_s");
     if (config.obstacle_count > 0) {
         const auto position = config.pose.position_m;
-        const auto boxes = obstacle_boxes(config.pool);
+        const auto boxes = obstacle_boxes(config);
         for (unsigned index = 0; index < config.obstacle_count; ++index) {
             const auto &box = boxes[index];
             const Vec3 nearest{std::clamp(position.x, box.min_m.x, box.max_m.x),
@@ -793,6 +878,7 @@ bool Echo::is_multipath() const {
 Ping simulate_ping(const Config &config, unsigned angle_grad) {
     validate(config);
     require_count(angle_grad, 0, 399, "angle_grad");
+    const auto boxes = obstacle_boxes(config);
     Ping ping;
     ping.angle_grad = angle_grad;
     ping.profile.resize(config.settings.range_samples);
@@ -803,6 +889,13 @@ Ping simulate_ping(const Config &config, unsigned angle_grad) {
     }
     const auto &settings = config.settings;
     const bool current_on = settings.water_current_x_m_s != 0 || settings.water_current_y_m_s != 0;
+    // Without current each ray contributes a constant weight across whole bins.
+    // Accumulate endpoint weights once and integrate whole bins in a backward pass.
+    const auto first_water_bin = static_cast<std::size_t>(minimum_range_m / bin_width);
+    std::vector<double> full_water_end_weights;
+    if (!current_on && !water_width.empty()) {
+        full_water_end_weights.resize(water_width.size());
+    }
     const double kx = 4 * pi / config.pool.length_m;
     const double ky = 4 * pi / config.pool.width_m;
     const double start_x =
@@ -824,48 +917,71 @@ Ping simulate_ping(const Config &config, unsigned angle_grad) {
             static_cast<double>(angle_grad) * 0.9 +
             fan_offset(horizontal, config.settings.horizontal_rays, horizontal_beam_width_deg);
         const double azimuth = azimuth_deg * degrees_to_radians;
+        const double cos_azimuth = std::cos(azimuth), sin_azimuth = std::sin(azimuth);
         for (unsigned vertical = 0; vertical < config.settings.vertical_rays; ++vertical) {
             const double elevation_deg =
                 fan_offset(vertical, config.settings.vertical_rays, vertical_beam_width_deg);
             const double elevation = elevation_deg * degrees_to_radians;
-            const Vec3 local{std::cos(elevation) * std::cos(azimuth),
-                             std::cos(elevation) * std::sin(azimuth), std::sin(elevation)};
+            const double cos_elevation = std::cos(elevation);
+            const Vec3 local{cos_elevation * cos_azimuth, cos_elevation * sin_azimuth,
+                             std::sin(elevation)};
             const Vec3 direction = rotate(local, config.pose);
             const unsigned ray_id = horizontal * config.settings.vertical_rays + vertical;
-            const double weight = std::cos(elevation) / total_weight;
+            const double weight = cos_elevation / total_weight;
             if (!water_width.empty()) {
                 const double wall_range =
-                    next_hit(config.pose.position_m, direction, config).distance_m;
-                for (std::size_t bin = 0; bin < water_width.size(); ++bin) {
-                    const double begin = static_cast<double>(bin) * bin_width;
-                    if (begin >= wall_range) {
-                        break;
+                    next_contact(config.pose.position_m, direction, config.pool, boxes).distance_m;
+                if (!current_on) {
+                    const double end = std::min(wall_range, settings.max_range_m);
+                    if (end > minimum_range_m) {
+                        const std::size_t last = std::min(water_width.size() - 1,
+                                                          static_cast<std::size_t>(end / bin_width));
+                        const double first_edge = static_cast<double>(first_water_bin + 1) * bin_width;
+                        water_width[first_water_bin] +=
+                            weight * (std::min(end, first_edge) - minimum_range_m);
+                        if (last > first_water_bin) {
+                            const double last_edge = static_cast<double>(last) * bin_width;
+                            water_width[last] += weight * std::max(0.0, end - last_edge);
+                            full_water_end_weights[last] += weight;
+                        }
                     }
-                    const double low = std::max(begin, minimum_range_m);
-                    const double high = std::min(begin + bin_width, wall_range);
-                    if (high <= low) {
-                        continue;
+                } else {
+                    for (std::size_t bin = first_water_bin; bin < water_width.size(); ++bin) {
+                        const double begin = static_cast<double>(bin) * bin_width;
+                        if (begin >= wall_range) {
+                            break;
+                        }
+                        const double low = std::max(begin, minimum_range_m);
+                        const double high = std::min(begin + bin_width, wall_range);
+                        if (high <= low) {
+                            continue;
+                        }
+                        const double r = (low + high) / 2;
+                        // Concentration varies with current; the propagation speed is unchanged.
+                        const double density = 1 + 0.18 * (std::sin(start_x + kx * direction.x * r) +
+                                                            std::cos(start_y + ky * direction.y * r));
+                        water_width[bin] += weight * (high - low) * density;
                     }
-                    const double r = (low + high) / 2;
-                    // Two periodic concentration variations advect with the horizontal current.
-                    // They change scattering strength, not the propagation speed.
-                    const double density =
-                        current_on ? 1 + 0.18 * (std::sin(start_x + kx * direction.x * r) +
-                                                 std::cos(start_y + ky * direction.y * r))
-                                   : 1;
-                    water_width[bin] += weight * (high - low) * density;
                 }
             }
             if (config.settings.return_model == ReturnModel::Reciprocal) {
-                trace_ray(config, direction, ray_id, azimuth_deg, elevation_deg, weight, ping);
+                trace_ray(config, boxes, direction, ray_id, azimuth_deg, elevation_deg, weight, ping);
             } else {
-                trace_receiver_ray(config, direction, ray_id, azimuth_deg, elevation_deg, weight,
+                trace_receiver_ray(config, boxes, direction, ray_id, azimuth_deg, elevation_deg, weight,
                                    ping);
             }
         }
     }
+    if (!full_water_end_weights.empty()) {
+        double active_weight = 0;
+        for (std::size_t bin = water_width.size(); bin > first_water_bin + 1;) {
+            --bin;
+            water_width[bin] += active_weight * bin_width;
+            active_weight += full_water_end_weights[bin];
+        }
+    }
     if (config.settings.return_model == ReturnModel::ReceiverPaths) {
-        receive_single_wall_specular(config, ping);
+        receive_single_wall_specular(config, boxes, ping);
     }
     // Shell volume is solid_angle * range² * dr. Apply the existing two-way spreading
     // and absorption to its diffuse return, using bin-centre quadrature.
@@ -880,7 +996,8 @@ Ping simulate_ping(const Config &config, unsigned angle_grad) {
             water_width[bin] * spreading * spreading * spreading * spreading *
             std::exp(-2 * config.settings.absorption_per_m * range);
     }
-    scatter_volume(config, angle_grad, ping);
+    scatter_volume(config, boxes, angle_grad, ping);
+    apply_receiver_effects(config, ping);
     for (auto &echo : ping.echoes) {
         if (echo.return_kind == ReturnKind::Reciprocal) {
             echo.return_start_vertex = echo.outward_hits;

@@ -30,13 +30,129 @@ void finish_route_job(viewer::Model &model) {
     check(!model.route_scan_pending(), "asynchronous route scan must finish within the bounded test poll");
 }
 
+void object_accuracy_and_parallel_scan() {
+    viewer::Model model({});
+    auto config = model.config;
+    config.obstacle_count = 1;
+    check(model.apply(config, 0), "one-box accuracy fixture applies");
+    const auto boxes = sonar::obstacle_boxes(config);
+    const auto center = (boxes[0].min_m + boxes[0].max_m) * 0.5;
+    viewer::ObjectTrack track;
+    track.center_xy_m = {center.x - config.pool.length_m / 2 + 0.3,
+                         center.y - config.pool.width_m / 2 + 0.4};
+    track.best_confidence = track.confidence = 0.9;
+    model.object_tracks = {track, track};
+    model.set_object_threshold(0.75); // Refresh scoring without adding an observation.
+    check(model.object_accuracy.matches.size() == 1 && model.object_accuracy.unmatched == 1 &&
+              model.object_accuracy.matches[0].box_id == 1 &&
+              std::abs(model.object_accuracy.matches[0].error_m - 0.5) < 1e-10,
+          "one simulated box scores once and XY error measures distance to its centre");
+    const auto test_root = std::filesystem::temp_directory_path() /
+        ("sonar-object-accuracy-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+    model.start_live_test(test_root);
+    model.stop_live_test();
+    model.load_latest_test(test_root);
+    const auto &saved_errors = model.live_test.object_errors;
+    check(model.live_test.error.empty() && saved_errors.matched == 1 &&
+              saved_errors.unmatched == 1 && std::abs(saved_errors.sum_m - 0.5) < 1e-10,
+          "reloading a local test retains measured object errors and match counts");
+    const auto &result = model.live_test;
+    const auto median = result.object_samples.percentile(50);
+    check(result.object_opportunities == 1 && result.objects_within_one_m == 1 && median &&
+              std::abs(*median - 0.5) < 1e-10,
+          "reloading uses actual boxes as opportunities and retains per-match errors for percentiles");
+    std::filesystem::remove(model.live_test.csv);
+    std::filesystem::remove(model.live_test.csv.parent_path());
+    std::filesystem::remove(test_root);
+
+    config.settings.speckle_strength = 0.4;
+    config.settings.receiver_noise_mean = 1e-14;
+    const auto serial = viewer::build_scan_snapshot(config, 17, viewer::FilterStrength::Balanced,
+                                                   std::nullopt, 1);
+    const auto parallel = viewer::build_scan_snapshot(config, 17, viewer::FilterStrength::Balanced,
+                                                     std::nullopt, 4);
+    check(serial.reference == parallel.reference &&
+              serial.estimate.retained_bins == parallel.estimate.retained_bins,
+          "the scan reference and estimator masks are independent of worker count");
+    for (std::size_t angle = 0; angle < serial.profiles.size(); ++angle) {
+        for (std::size_t bin = 0; bin < serial.profiles[angle].size(); ++bin) {
+            check(serial.profiles[angle][bin].combined_intensity() ==
+                      parallel.profiles[angle][bin].combined_intensity(),
+                  "serial and parallel profiles must agree exactly for all headings");
+        }
+    }
+}
+
+void receiver_seed_preserves_supported_walls() {
+    viewer::Model model({});
+    auto config = model.config;
+    config.pool.length_m = 50;
+    config.pool.width_m = 25;
+    config.pose.position_m = {25, 12.5, 1.5};
+    config.obstacle_count = 15;
+    auto &settings = config.settings;
+    settings.max_range_m = 50;
+    settings.range_samples = 1200;
+    settings.surface_model = sonar::SurfaceModel::Roughness;
+    settings.surface_roughness_m = 0.00015;
+    settings.return_model = sonar::ReturnModel::ReceiverPaths;
+    settings.water_backscatter_per_m = 1e-8;
+    settings.speckle_strength = 0.65;
+    settings.receiver_noise_mean = 1e-14;
+    settings.receiver_seed = 45;
+    check(model.apply(config, 0) && model.estimate.walls.size() == 4,
+          "receiver-seed regression starts with a complete supported rectangle");
+    model.set_estimated_pool(true);
+    const auto old_noise = model.scan[0][50].receiver_noise;
+    const auto old_sample_count = model.scene_position_count;
+    ++settings.receiver_seed;
+    check(model.apply(config, 0) && model.estimate.held_walls &&
+              model.estimate.walls.size() == 4 && !model.estimate_rejected,
+          "a stochastic evidence drop at the same pose holds the previous wall fit");
+    check(model.scan[0][50].receiver_noise != old_noise && model.image_energy(0, 50) == 0 &&
+              model.scene_position_count == old_sample_count,
+          "the held fit masks new returns without counting an independent position sample");
+
+    ++settings.receiver_seed;
+    config.pose.position_m.x = 36;
+    check(model.apply(config, 0) && !model.estimate.held_walls,
+          "a changed pose never uses stationary walls from an earlier receiver seed");
+}
+
 } // namespace
 
 int main() {
     try {
+        viewer::ErrorSamples errors;
+        check(!errors.percentile(90), "percentiles require samples");
+        for (const double value : {1.5, 0.5, 2.5, 1.0, 0.25, 1.25, 0.75, 2.0, 0.1, 3.0}) {
+            errors.add(value);
+        }
+        check(errors.percentile(50) == 1.0 && errors.percentile(90) == 2.5 &&
+                  errors.percentile(95) == 3.0,
+              "percentiles use nearest rank over measured errors");
+        object_accuracy_and_parallel_scan();
+        receiver_seed_preserves_supported_walls();
         viewer::Model model({});
         const auto original_pose = model.config.pose;
         const auto original_revision = model.scan_revision;
+        viewer::ObjectTrack remembered;
+        remembered.confidence = 0.65;
+        remembered.best_confidence = 0.8;
+        remembered.misses = 1;
+        const auto last_known = model.track_on_image(remembered);
+        check(last_known.has_value(), "a remembered object can be projected from the pool anchor");
+        model.estimate_rejected = true;
+        const auto saved_status = model.estimate.status;
+        model.estimate.status = viewer::PoolInferenceStatus::Insufficient;
+        model.config.pose.position_m.x += 1;
+        const auto after_motion = model.track_on_image(remembered);
+        check(after_motion && std::abs((*after_motion)[0] - (*last_known)[0] + 1) < 1e-8,
+              "rejected wall fit keeps object memory aligned with simulated displacement");
+        model.config.pose = original_pose;
+        model.estimate.status = saved_status;
+        model.estimate_rejected = false;
         for (const sonar::Pose pose : {original_pose, sonar::Pose{{2, 3, 1}, 20, -35, 90}}) {
             model.config.pose = pose;
             const sonar::Vec3 local{1.2, -0.7, 0.4};
@@ -199,6 +315,8 @@ int main() {
             }
             check(layout.image.width == layout.image.height &&
                       layout.ray_panel.x + layout.ray_panel.width < layout.image_panel.x &&
+                      layout.ray_panel.y + layout.ray_panel.height < layout.transport.y &&
+                      expanded.image_panel.y + expanded.image_panel.height < expanded.transport.y &&
                       layout.world.height > expanded.world.height && layout.profile.height == 0,
                   "comparison panels do not overlap; image aspect is fixed; closing profile gives "
                   "space to geometry");
@@ -395,6 +513,20 @@ int main() {
               "invalid move preserves the previous scan cache");
         check(viewer::Model::route_steps == 120 && viewer::Model::route_step_seconds == 0.2,
               "route uses shorter steps while preserving its 24 second loop");
+        const auto test_root = std::filesystem::temp_directory_path() /
+            ("sonar-recording-" + std::to_string(
+                std::chrono::steady_clock::now().time_since_epoch().count()));
+        model.set_route_pattern(viewer::RoutePattern::FigureEight);
+        const auto crossing = model.route_waypoint(0);
+        near(crossing, model.route_waypoint(viewer::Model::route_steps / 2),
+             "figure eight revisits its crossing on the opposite traversal");
+        model.set_route_pattern(viewer::RoutePattern::WallPass);
+        check(model.route_waypoint(0).y == model.route_waypoint(20).y,
+             "wall pass holds its lateral distance");
+        model.set_route_pattern(viewer::RoutePattern::Ellipse);
+        model.start_live_test(test_root);
+        check(model.test_recording() && model.live_test.samples == 1,
+              "recording writes the initial scan");
         model.set_route_playing(true);
         model.tick(0.19);
         check(model.scan_revision == moved_revision && !model.route_scan_pending(),
@@ -420,6 +552,18 @@ int main() {
                       model.ping.profile[bin].multipath_intensity == model.scan[53][bin].multipath_intensity,
                   "current ping is refreshed at commit if heading changed during background work");
         }
+        check(model.live_test.samples == 2, "each installed route scan is recorded once");
+        model.stop_live_test();
+        const auto saved = model.live_test;
+        model.load_latest_test(test_root);
+        check(model.live_test.error.empty() && model.live_test.csv == saved.csv &&
+                  model.live_test.samples == saved.samples &&
+                  model.live_test.positions == saved.positions &&
+                  std::abs(model.live_test.error_sum_m - saved.error_sum_m) < 1e-8,
+              "loading the last local CSV reconstructs the live summary");
+        std::filesystem::remove(saved.csv);
+        std::filesystem::remove(saved.csv.parent_path());
+        std::filesystem::remove(test_root);
         const auto before_pause = model.scan_revision;
         model.tick(0.2);
         check(model.route_scan_pending(), "next waypoint schedules one background scan");

@@ -5,9 +5,11 @@
 #include "wavefront.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <optional>
 #include <string>
@@ -17,7 +19,9 @@ namespace viewer {
 
 enum class Projection { Perspective, Top, Side };
 enum class Channel { Combined, Direct, Multipath, Volume };
-enum class SettingsTab { Pool, Scattering, Current };
+enum class RoutePattern { Ellipse, FigureEight, WallPass, Zigzag };
+enum class SettingsTab { Pool, Scattering, Current, Receiver, ObjectFilter };
+enum class TransportTab { Play, Settings, Coords };
 
 // Owns the immutable launch geometry and physical age of one displayed emission.
 struct EmittedFront {
@@ -25,6 +29,11 @@ struct EmittedFront {
     unsigned angle_grad{};
     unsigned revision{};
     double age_s{};
+};
+
+struct WallTrackingPrior {
+    PointXY predicted_center;
+    std::vector<PointXY> objects_local;
 };
 
 // A worker builds this value from copied inputs without accessing Model or graphics.
@@ -37,13 +46,64 @@ struct ScanSnapshot {
     std::vector<sonar::Vec3> particles;
     double reference{};
     PoolEstimate estimate;
+    bool used_object_prior{};
     GeometricWavefront wavefront;
 };
 
 ScanSnapshot build_scan_snapshot(sonar::Config config, unsigned angle_grad,
-                                 FilterStrength strength);
+                                 FilterStrength strength,
+                                 const std::optional<WallTrackingPrior> &prior = std::nullopt,
+                                 unsigned scan_workers = 0);
 
 // Owns a selected ping and all 400 stationary scan profiles. Display changes reuse the scan.
+struct ObjectMatch {
+    unsigned box_id{};
+    PointXY tracked_local;
+    PointXY truth_local;
+    double error_m{};
+};
+
+struct ObjectAccuracy {
+    std::vector<ObjectMatch> matches;
+    unsigned unmatched{};
+};
+
+struct ObjectErrorTotals {
+    unsigned matched{};
+    unsigned unmatched{};
+    double sum_m{};
+    double worst_m{};
+    void add(const ObjectAccuracy &frame);
+};
+
+class ErrorSamples {
+public:
+    void add(double error_m);
+    std::size_t size() const { return values.size(); }
+    std::optional<double> percentile(unsigned percent) const;
+
+private:
+    mutable std::vector<double> values;
+    mutable bool sorted{true};
+};
+
+struct LiveTest {
+    std::filesystem::path csv;
+    std::string error;
+    unsigned samples{};
+    unsigned positions{};
+    unsigned within_ten_cm{};
+    unsigned over_one_m{};
+    unsigned rejected{};
+    unsigned object_opportunities{};
+    unsigned objects_within_one_m{};
+    ObjectErrorTotals object_errors;
+    ErrorSamples position_samples;
+    ErrorSamples object_samples;
+    double error_sum_m{};
+    double worst_error_m{};
+};
+
 struct Model {
     sonar::Config config;
     sonar::Config draft;
@@ -54,11 +114,32 @@ struct Model {
     unsigned scan_revision{};
     PoolEstimate estimate;
     unsigned estimate_revision{};
+    bool estimate_rejected{};
+    bool used_object_prior{};
+    double object_threshold{0.75};
+    void set_object_threshold(double threshold);
+    std::vector<ObjectTrack> object_tracks;
+    std::optional<PointXY> track_on_image(const ObjectTrack &track) const;
+    bool test_open{};
+    bool test_percentiles{};
+    LiveTest live_test;
+    ObjectAccuracy object_accuracy;
+    ObjectErrorTotals scene_object_errors;
+    std::optional<double> scan_position_error_m;
+    double scene_position_error_sum_m{};
+    double scene_position_worst_m{};
+    unsigned scene_position_count{};
+    bool test_recording() const { return test_output.is_open(); }
+    void start_live_test(const std::filesystem::path &directory);
+    void stop_live_test();
+    void load_latest_test(const std::filesystem::path &directory);
     FilterStrength filter_strength{FilterStrength::Balanced};
-    bool show_pool_coordinates{};
+    TransportTab transport_tab{TransportTab::Play};
     static constexpr unsigned route_steps = 120;
     static constexpr double route_step_seconds = 0.2;
     bool route_playing{};
+    RoutePattern route_pattern{RoutePattern::Ellipse};
+    void set_route_pattern(RoutePattern pattern);
     bool estimated_pool{};
     Channel channel{Channel::Combined};
     double gain_db{};
@@ -75,7 +156,6 @@ struct Model {
     double progress{};
     bool playing{true};
     bool loop_playback{true};
-    bool playback_open{};
     bool display_open{};
     bool transport_fade{true};
     double playback_seconds{5};
@@ -148,15 +228,29 @@ struct Model {
         FilterStrength strength{};
         std::uint64_t generation{};
     };
+    struct PositionAnchor {
+        std::array<double, 2> center;
+        sonar::Vec3 pose;
+        double yaw_deg;
+    };
+    std::optional<PositionAnchor> position_anchor;
+    std::ofstream test_output;
+    std::chrono::steady_clock::time_point test_started;
+    void refresh_accuracy(bool count_sample);
+    void record_test_sample();
     unsigned route_index{};
     double route_elapsed_s{};
+    double route_obstacle_time_s{};
     std::uint64_t route_generation{};
     std::uint64_t route_job_generation{};
     std::optional<RouteRequest> pending_route;
     // Never reset while running on a UI path. The future may join during Model destruction.
     std::future<ScanSnapshot> route_future;
     void invalidate_route_work();
-    void install_snapshot(ScanSnapshot snapshot, bool preserve_playback);
+    void install_snapshot(ScanSnapshot snapshot, bool preserve_playback,
+                          bool keep_tracking = false);
+    std::optional<PointXY> predicted_pool_center(const sonar::Config &next) const;
+    std::optional<WallTrackingPrior> wall_prior(const sonar::Config &next) const;
     void advance_route(double seconds);
 };
 

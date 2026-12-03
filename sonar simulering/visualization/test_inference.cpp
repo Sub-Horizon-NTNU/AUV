@@ -299,6 +299,71 @@ void olympic_pool_with_particle_clutter() {
     }
 }
 
+void known_pool_and_objects() {
+    const RectangleFixture fixture;
+    auto scan = synthetic(fixture, 0.03, false, false);
+    for (unsigned angle : {397U, 398U, 399U, 0U, 1U, 2U, 3U}) {
+        pulse(scan[angle], 2.0, 0.03, 5, 1);
+        pulse(scan[angle], 13.0, 0.03, 12, 0);
+    }
+    viewer::InferenceOptions options;
+    options.pool_size_m = {8, 6};
+    const auto estimate = viewer::infer_pool(scan, options);
+    check(estimate.walls.size() == 4, "known dimensions preserve the actual rectangular walls");
+    check(estimate.objects.size() == 1 && estimate.objects[0].support_angles == 7 &&
+              std::abs(estimate.objects[0].center_xy_m[0] - 2) < 0.1,
+          "an interior candidate can span heading zero; outside ghosts are excluded");
+    options.pool_size_m = {40, 20};
+    check(viewer::infer_pool(scan, options).walls.empty(),
+          "an incompatible pool size must not produce a position from the same echoes");
+}
+
+void object_persistence_and_wall_masks() {
+    std::vector<viewer::ObjectTrack> tracks;
+    for (unsigned frame = 0; frame < 4; ++frame) {
+        viewer::update_object_tracks(tracks, {{2.0 + 0.01 * frame, 0}, {2.15, 0}},
+                                     {0.15 * frame, 0});
+        check(tracks.size() == 1, "nearby split echoes reinforce one track");
+        check(tracks.front().confirmed(0.75) == (frame == 3),
+              "a track must persist across four observations at the default threshold");
+    }
+    check(tracks.front().corroborated_view && !tracks.front().confirmed(0.90),
+          "a new viewpoint supports feedback and higher thresholds require more evidence");
+    viewer::update_object_tracks(tracks, {}, {0.6, 0});
+    check(!tracks.front().confirmed(0.75) && tracks.front().visible(0.75),
+          "an established object stays visible for a short dropout but cannot mask walls");
+    const double after_miss = tracks.front().confidence;
+    viewer::update_object_tracks(tracks, {}, {0.0, 0}, false);
+    check(tracks.front().visible(0.75) &&
+              tracks.front().confidence / after_miss > 0.92,
+          "loss of localization ages the track more slowly than a real miss");
+    for (unsigned update = 0; update < 30; ++update) {
+        viewer::update_object_tracks(tracks, {{0.8, 0}}, {0, 0});
+    }
+    check(tracks.size() == 2 && tracks.front().visible(0.75) && tracks.front().misses > 12,
+          "a foreground object keeps the original target in long-term memory");
+    viewer::update_object_tracks(tracks, {{2.45, 0}, {0.8, 0}}, {0, 0});
+    check(tracks.size() == 2 && tracks.front().confirmed(0.75) &&
+              tracks.front().center_xy_m[0] > 2.25,
+          "a shifted return updates the remembered target instead of creating another");
+    for (unsigned miss = 0; miss < 12; ++miss) {
+        viewer::update_object_tracks(tracks, {}, {0, 0});
+    }
+    check(tracks.empty(), "repeated misses in a clear view remove absent objects");
+
+    const RectangleFixture fixture;
+    auto scan = synthetic(fixture, 0.03, false, false);
+    for (unsigned angle : {397U, 398U, 399U, 0U, 1U, 2U, 3U}) {
+        pulse(scan[angle], 2.0, 0.03, 5, 1);
+    }
+    viewer::InferenceOptions options;
+    options.pool_size_m = {8, 6};
+    options.tracked_objects = {{2, 0}};
+    const auto estimate = viewer::infer_pool(scan, options);
+    check(estimate.walls.size() == 4 && estimate.objects.size() == 1,
+          "a wall exclusion preserves the interior object observation");
+}
+
 } // namespace
 
 int main() {
@@ -307,6 +372,8 @@ int main() {
         abstention_and_long_pulse();
         configurable_strength_and_disjoint_runs();
         olympic_pool_with_particle_clutter();
+        known_pool_and_objects();
+        object_persistence_and_wall_masks();
         std::cout << "PASS: signal-only rectangular prior, stronger ghosts, scatter, channel-sum "
                      "invariance, partial/empty abstention, long pulses and large-pool clutter\n";
         return 0;

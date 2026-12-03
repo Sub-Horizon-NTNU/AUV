@@ -338,6 +338,34 @@ void extended_horizon_and_reuse() {
     inside(many_seams, config);
 }
 
+void box_reflection_and_shadow() {
+    sonar::Config config;
+    config.obstacle_count = 1;
+    config.pose.position_m = {1, 2.5, 2.3};
+    config.settings.absorption_per_m = 0;
+    config.settings.backscatter_fraction = 0;
+    const auto front = viewer::make_wavefront(config, 0, 1, 1);
+    const double c = config.settings.sound_speed_m_s;
+    const auto incident = front.sample_at_time(1.9 / c).points.front();
+    const auto reflected = front.sample_at_time(2.4 / c).points.front();
+    near(incident.position_m.x, 2.9, "front approaches near box face at x=3");
+    near(reflected.position_m.x, 2.6, "front reflects 0.4 m back from the box");
+    near(reflected.direction.x, -1, "instantaneous arrow reverses direction at the box");
+    near(reflected.relative_energy, sonar::obstacle_reflection / (2.4 * 2.4),
+         "front picks up box reflection loss");
+    check(reflected.segment_index == 1, "box counts as a front reflection");
+
+    const auto spread = viewer::make_wavefront(config, 0, 1, 11).sample_at_time(2.4 / c);
+    check(std::any_of(spread.points.begin(), spread.points.end(), [](const auto &p) {
+              return p.position_m.x > 3 && p.direction.x > 0;
+          }), "rays passing above or below the box continue forward");
+    for (const auto &edge : spread.links) {
+        const auto &a = spread.points[edge.first];
+        const auto &b = spread.points[edge.second];
+        check(a.direction.x * b.direction.x > 0, "shadow boundary cannot bridge opposing branches");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -348,6 +376,7 @@ int main() {
         dense_front_continuity();
         relative_transport_energy();
         extended_horizon_and_reuse();
+        box_reflection_and_shadow();
         std::cout << "PASS: full-window geometric travel, continuous reflections, wall seams, "
                      "pose, coherent transport energy, extended horizon, reuse and bounds\n";
         return 0;

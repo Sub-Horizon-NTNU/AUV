@@ -11,7 +11,8 @@ namespace {
 
 constexpr double radians = 3.14159265358979323846 / 180;
 
-void run_case(const char *name, const sonar::Config &config, bool balanced_only = false) {
+void run_case(const char *name, const sonar::Config &config, bool balanced_only = false,
+              bool known_size = false) {
     const auto &s = config.settings;
     const auto &p = config.pose;
     viewer::ScanProfiles scan;
@@ -32,6 +33,9 @@ void run_case(const char *name, const sonar::Config &config, bool balanced_only 
         viewer::InferenceOptions options;
         options.set_strength(strengths[i]);
         options.pulse_width_m = s.sound_speed_m_s * s.transmit_duration_us * 0.5e-6;
+        if (known_size) {
+            options.pool_size_m = {config.pool.length_m, config.pool.width_m};
+        }
         const auto estimate = viewer::infer_pool(scan, options);
         const auto coordinates = viewer::pool_coordinates(estimate);
         std::cout << name << ',' << labels[i] << ',' << config.pool.length_m << ','
@@ -55,13 +59,13 @@ void run_case(const char *name, const sonar::Config &config, bool balanced_only 
     }
 }
 
-void run_normal_cases(const sonar::Config &base) {
+void run_normal_cases(const sonar::Config &base, bool known_size) {
     const auto run = [&](const char *name, sonar::Vec3 position, double yaw, auto change) {
         auto config = base;
         config.pose.position_m = position;
         config.pose.yaw_deg = yaw;
         change(config.settings);
-        run_case(name, config, true);
+        run_case(name, config, true, known_size);
     };
     const auto standard = [](auto &) {};
     const auto gentle = [](auto &s) {
@@ -97,37 +101,41 @@ void run_normal_cases(const sonar::Config &base) {
     });
 }
 
-void run_obstacle_cases(sonar::Config config, unsigned count) {
+void run_obstacle_cases(sonar::Config config, unsigned count, bool known_size) {
     config.pose.position_m = {25, 12.5, 1.5};
     config.pose.yaw_deg = 0;
     config.obstacle_count = 0;
-    run_case("centre_clear", config, true);
+    run_case("centre_clear", config, true, known_size);
     config.obstacle_count = count;
-    run_case(count == 3 ? "centre_three_boxes" : "centre_six_boxes", config, true);
+    run_case(count == 3 ? "centre_three_boxes" : "centre_six_boxes", config, true, known_size);
     config.pose.position_m = {10, 12.5, 1.5};
     config.pose.yaw_deg = 17;
     config.obstacle_count = 0;
-    run_case("behind_box_clear", config, true);
+    run_case("behind_box_clear", config, true, known_size);
     config.obstacle_count = count;
-    run_case(count == 3 ? "behind_box_three_boxes" : "behind_box_six_boxes", config, true);
+    run_case(count == 3 ? "behind_box_three_boxes" : "behind_box_six_boxes", config, true, known_size);
     config.pose.position_m = {2, 2, 1.5};
     config.pose.yaw_deg = 37;
     config.obstacle_count = 0;
-    run_case("corner_clear", config, true);
+    run_case("corner_clear", config, true, known_size);
     config.obstacle_count = count;
-    run_case(count == 3 ? "corner_three_boxes" : "corner_six_boxes", config, true);
+    run_case(count == 3 ? "corner_three_boxes" : "corner_six_boxes", config, true, known_size);
 }
 
 } // namespace
 
 int main(int argc, char **argv) {
     try {
+        const bool known_size = argc > 2 && std::string_view(argv[argc - 1]) == "--known-size";
+        if (known_size) {
+            --argc;
+        }
         const bool normal = argc == 3 && std::string_view(argv[2]) == "--balanced-normal";
         const bool obstacles = argc == 3 && std::string_view(argv[2]) == "--balanced-obstacles";
         const bool six_boxes = argc == 3 && std::string_view(argv[2]) == "--balanced-six-obstacles";
         if (argc != 2 && !normal && !obstacles && !six_boxes) {
             std::cerr << "Usage: sonar_pool_benchmark examples/pool.cfg "
-                         "[--balanced-normal|--balanced-obstacles|--balanced-six-obstacles]\n";
+                         "[--balanced-normal|--balanced-obstacles|--balanced-six-obstacles] [--known-size]\n";
             return 1;
         }
         auto base = sonar::read_config(argv[1]);
@@ -143,20 +151,20 @@ int main(int argc, char **argv) {
                "observed_axes,true_center_x_m,true_center_y_m,estimated_center_x_m,"
                "estimated_center_y_m,error_m\n";
         if (normal) {
-            run_normal_cases(base);
+            run_normal_cases(base, known_size);
             return 0;
         }
         if (obstacles || six_boxes) {
-            run_obstacle_cases(base, six_boxes ? 6U : 3U);
+            run_obstacle_cases(base, six_boxes ? 6U : 3U, known_size);
             return 0;
         }
-        run_case("center", base);
+        run_case("center", base, false, known_size);
         base.pose.position_m = {10, 7.5, 1.5};
-        run_case("off_center", base);
+        run_case("off_center", base, false, known_size);
         const auto vary = [&](const char *name, auto change) {
             auto config = base;
             change(config);
-            run_case(name, config);
+            run_case(name, config, false, known_size);
         };
         vary("off_center_rotated", [](auto &c) { c.pose.yaw_deg = 17; });
         vary("near_corner", [](auto &c) {

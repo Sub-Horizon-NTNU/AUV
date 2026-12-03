@@ -23,8 +23,9 @@ struct WavefrontPoint {
 
 struct WavefrontFrame {
     std::vector<WavefrontPoint> points;
-    // Point-index pairs. Neighbor chords split at every unfolded wall crossing,
-    // so reflected patches meet at the wall instead of leaving artificial gaps.
+    // Point-index pairs. Empty-pool chords split at every unfolded wall crossing,
+    // so reflected patches meet at the wall. In box scenes, chords link only
+    // matching reflection histories with no box between their endpoints.
     std::vector<std::pair<std::size_t, std::size_t>> links;
 };
 
@@ -33,15 +34,17 @@ struct WavefrontRay {
     sonar::Vec3 direction; // Unit launch direction in the pool frame.
     // Cached logarithms of coherent energy survival at xmin,xmax,ymin,ymax,floor,surface.
     std::array<double, 6> log_face_survival{};
+    std::array<double, 3> coherent{};
 };
 
 /**
  * Low-resolution GEOMETRIC wavefront in the Ping360 fan, not acoustic pressure,
  * an omnidirectional wave, interference, diffraction or a wave-equation solution.
  * Cache launch directions once per configuration/angle. Sampling folds straight
- * propagation through mirrored copies of the rectangular pool. Every ray persists
+ * propagation through mirrored copies of an empty rectangular pool. Scenes with
+ * boxes follow piecewise specular rays through the frozen geometry. Every ray persists
  * until the chosen diagnostic horizon (Rmax/c by default), including travel
- * before/after contacts retained by the echo model.
+ * before/after contacts retained by the echo model, up to a diagnostic contact guard.
  * Geometry ignores the echo hit budget. A relative transport-energy proxy combines
  * one-way absorption, inverse-square spreading and coherent material survival at each
  * crossed face. Zero energy does not erase geometry. Diffuse branches, particle-
@@ -56,6 +59,9 @@ struct GeometricWavefront {
     sonar::Vec3 dimensions_m;
     std::vector<WavefrontRay> rays;
     double absorption_per_m{};
+    sonar::Pool pool;
+    std::vector<sonar::ObstacleBox> boxes; // Frozen at launch for this diagnostic.
+
 
     /// One-way propagation window Rmax/c seconds, independent of any selected echo.
     /// horizon_s=0 retains Rmax/c. An explicit 0.001..0.1 s horizon changes only this

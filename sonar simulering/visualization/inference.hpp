@@ -12,6 +12,8 @@ namespace viewer {
 
 using ScanProfiles = std::array<std::vector<sonar::RangeBin>, 400>;
 enum class FilterStrength { Relaxed, Balanced, Strict };
+using PointXY = std::array<double, 2>;
+inline constexpr double object_exclusion_radius_m = 0.55;
 
 struct InferenceOptions {
     // Apparent-range extent c*transmit_duration/2, in metres. Peak clusters use
@@ -25,6 +27,10 @@ struct InferenceOptions {
     double relative_support_fraction{0.85};
     double global_support_fraction{0.25};
     double retention_width_scale{1.25};
+    // Zero in both slots selects unconstrained fitting. Known dimensions contain no pose.
+    std::array<double, 2> pool_size_m{};
+    // Optional sonar-local masks for wall fitting only. Object detection still sees all peaks.
+    std::vector<PointXY> tracked_objects;
     // Changes filtering/evidence settings only; acquisition widths/ranges are preserved.
     void set_strength(FilterStrength strength);
 };
@@ -54,9 +60,35 @@ struct EstimatedWall {
     double rms_residual_m{};
 };
 
+struct EstimatedObject {
+    std::array<double, 2> center_xy_m{};
+    unsigned support_angles{};
+};
+
+// Tracking runs once per new acquisition, in a shared pool-centred XY frame.
+struct ObjectTrack {
+    PointXY center_xy_m{};
+    PointXY first_view_xy_m{};
+    double confidence{}; // Relative evidence score; not a calibrated probability.
+    unsigned consecutive_hits{};
+    unsigned misses{};
+    unsigned clear_misses{};
+    bool corroborated_view{};
+    double best_confidence{}; // Highest score earned over at least three consecutive hits.
+    bool visible(double threshold) const;
+    bool confirmed(double threshold) const {
+        return misses == 0 && best_confidence >= threshold && confidence >= threshold;
+    }
+};
+
+void update_object_tracks(std::vector<ObjectTrack> &tracks, const std::vector<PointXY> &observations,
+                          PointXY view_xy_m, bool registered = true, double range_m = 50);
+
 struct PoolEstimate {
     PoolInferenceStatus status{PoolInferenceStatus::Insufficient};
+    bool held_walls{};
     std::vector<EstimatedWall> walls;
+    std::vector<EstimatedObject> objects;
     // NaN marks an angle without a supported finite wall segment.
     std::array<double, 400> predicted_range_m{};
     // Masks only measured bins; an enabled bit does not synthesize or rescale energy.
@@ -68,14 +100,18 @@ struct PoolEstimate {
     bool retains(unsigned angle_grad, std::size_t bin) const;
 };
 
+void retain_previous_walls(PoolEstimate &current, const PoolEstimate &previous,
+                           const ScanProfiles &profiles, const InferenceOptions &options);
+
 /**
  * Deterministic first-pass rectangular-pool PRIOR, not SLAM or a general multipath
  * classifier. Consumes only 400 stationary signal profiles and acquisition widths.
- * Channel labels are opaque: every decision uses direct+multipath+volume sums.
+ * Channel labels are opaque: every decision uses the combined measured profile.
  * Requires cross-angle line support and consecutive headings; chooses nearer
  * substantially supported orthogonal planes over farther mirrored candidates. Unsupported walls
  * are omitted and sparse/empty evidence can yield Insufficient or Partial results.
- * No pool dimensions, vehicle pose, Echo, path or simulation-truth labels enter.
+ * Optional known dimensions constrain opposing wall pairs. Vehicle pose, Echo,
+ * path and simulation-truth labels are not inference inputs.
  * Assumes a level scan plane; yaw/in-plane rotation is supported, arbitrary tilt
  * is not observable from these inputs. Long pulses, vertical fan projection,
  * near walls inside minimum range and coherent rectangular ghosts remain ambiguous.

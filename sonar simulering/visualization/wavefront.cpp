@@ -146,6 +146,82 @@ void append_folded_chord(WavefrontFrame &frame, std::size_t first, std::size_t s
     frame.links.emplace_back(last, second);
 }
 
+void sample_box_scene(const GeometricWavefront &geometry, double traveled_m, WavefrontFrame &frame) {
+    // Shared collision geometry gives the front the same box shadows and contacts
+    // as the echo paths. Keep separate front patches after different reflections.
+    constexpr unsigned contact_limit = 512;
+    std::vector<std::uint64_t> paths;
+    paths.reserve(geometry.rays.size());
+    for (const auto &ray : geometry.rays) {
+        auto position = geometry.origin_m;
+        auto direction = ray.direction;
+        double remaining = traveled_m;
+        double box_survival = 1;
+        double log_survival = 0;
+        std::uint64_t path = 14695981039346656037ULL;
+        unsigned segment = 0;
+        while (remaining > 0 && segment < contact_limit) {
+            const auto contact =
+                sonar::next_contact(position, direction, geometry.pool, geometry.boxes);
+            if (contact.distance_m > remaining) {
+                position = position + direction * remaining;
+                remaining = 0;
+                break;
+            }
+            position = contact.position_m;
+            remaining -= contact.distance_m;
+            ++segment;
+            path = (path ^ ((static_cast<std::uint64_t>(contact.obstacle_id) << 6) | contact.mask)) *
+                   1099511628211ULL;
+            for (unsigned face = 0; face < 6; ++face) {
+                if (!(contact.mask & (1U << face))) {
+                    continue;
+                }
+                // Incidence is unchanged by axis-aligned reflections. Reuse the
+                // wall/roughness weights; box faces use the box material instead.
+                if (contact.obstacle_id) {
+                    box_survival *= sonar::obstacle_reflection * ray.coherent[face / 2];
+                } else {
+                    log_survival += ray.log_face_survival[face];
+                }
+                if (face < 2) {
+                    direction.x = -direction.x;
+                } else if (face < 4) {
+                    direction.y = -direction.y;
+                } else {
+                    direction.z = -direction.z;
+                }
+            }
+        }
+        const double range = std::max(1.0, traveled_m);
+        const double energy = remaining > 0 ? 0
+            : box_survival * std::exp(log_survival - geometry.absorption_per_m * traveled_m) /
+                (range * range);
+        paths.push_back(path);
+        frame.points.push_back({ray.ray_id, ray.ray_id / geometry.vertical_rays,
+                                ray.ray_id % geometry.vertical_rays, segment, position,
+                                remaining > 0 ? sonar::Vec3{} : direction, energy});
+    }
+    const auto link = [&](std::size_t a, std::size_t b) {
+        const auto &first = frame.points[a];
+        const auto &second = frame.points[b];
+        if (first.segment_index == second.segment_index && first.segment_index < contact_limit &&
+            paths[a] == paths[b] &&
+            !sonar::obstacle_blocks_segment(geometry.boxes, first.position_m, second.position_m) &&
+            !sonar::obstacle_blocks_segment(geometry.boxes, second.position_m, first.position_m)) {
+            frame.links.emplace_back(a, b);
+        }
+    };
+    for (std::size_t i = 0; i < geometry.rays.size(); ++i) {
+        if (i + geometry.vertical_rays < geometry.rays.size()) {
+            link(i, i + geometry.vertical_rays);
+        }
+        if ((i + 1) % geometry.vertical_rays != 0) {
+            link(i, i + 1);
+        }
+    }
+}
+
 } // namespace
 
 GeometricWavefront make_wavefront(const sonar::Config &config, unsigned angle_grad,
@@ -162,9 +238,11 @@ GeometricWavefront make_wavefront(const sonar::Config &config, unsigned angle_gr
                               config.settings.max_range_m,
                               config.pose.position_m,
                               {config.pool.length_m, config.pool.width_m, config.pool.depth_m},
-                              {}};
+                              {},
+                              config.settings.absorption_per_m,
+                              config.pool,
+                              sonar::obstacle_boxes(config)};
     result.rays.reserve(static_cast<std::size_t>(horizontal_rays) * vertical_rays);
-    result.absorption_per_m = config.settings.absorption_per_m;
     for (unsigned horizontal = 0; horizontal < horizontal_rays; ++horizontal) {
         const double azimuth = (angle_grad * 0.9 + ((horizontal + 0.5) / horizontal_rays - 0.5) *
                                                        sonar::horizontal_beam_width_deg) *
@@ -184,6 +262,7 @@ GeometricWavefront make_wavefront(const sonar::Config &config, unsigned angle_gr
                     config.settings.surface_model == sonar::SurfaceModel::Legacy
                         ? 1 - config.settings.backscatter_fraction
                         : sonar::surface_response(config.settings, mu).coherent_share;
+                ray.coherent[face / 2] = coherent;
                 const double survival = material * coherent;
                 ray.log_face_survival[face] =
                     survival > 0 ? std::log(survival) : -std::numeric_limits<double>::infinity();
@@ -219,9 +298,13 @@ void GeometricWavefront::sample_into(double time_s, WavefrontFrame &frame, doubl
         return;
     }
     const double traveled_m = sound_speed_m_s * time_s;
-    std::vector<std::array<int, 3>> cells(rays.size());
     frame.points.reserve(rays.size());
     frame.links.reserve(2 * rays.size());
+    if (!boxes.empty()) {
+        sample_box_scene(*this, traveled_m, frame);
+        return;
+    }
+    std::vector<std::array<int, 3>> cells(rays.size());
     for (const auto &ray : rays) {
         const auto position = origin_m + ray.direction * traveled_m;
         frame.points.push_back({ray.ray_id,

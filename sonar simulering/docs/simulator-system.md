@@ -171,9 +171,12 @@ Join a path to its return using both `ping_id` and `echo_id`. A profile represen
 | Choose a heading, including while the scan plays | Recompute geometry for the selected ping and heading. Reuse the cached full scan. |
 | Change gain, span, camera or channel | Update the view or selection from existing data. The profiles retain their physical values. |
 | Change Estimated pool filter strength | Refit the estimate from cached profiles and update the bin mask. |
-| Play route | Visit discrete poses and compute a new stationary scan at each. |
+| Play route | Visit discrete poses, advance moving boxes and compute a stationary scan at each accepted waypoint. |
 
-[Pool inference](../visualization/inference.cpp) sums the channels and projects candidate range peaks into the sonar-local XY plane. It searches orientations for support across several headings for four orthogonal or opposing wall normals, then refines the most supported orientation and keeps wall sections with enough evidence. The only acquisition inputs are the profiles and their range and pulse parameters.
+[Pool inference](../visualization/inference.cpp) sums the channels and projects candidate range peaks into the sonar-local XY plane. It searches orientations for support across several headings for four orthogonal or opposing wall normals, then refines the most supported orientation and keeps wall sections with enough evidence. The viewer also supplies the configured pool length and width. These dimensions
+constrain the sum of opposing wall distances during candidate selection and
+again after refinement. A single supported pair yields one observed axis. The
+standalone inference API still supports fitting without known dimensions.
 
 For a candidate wall with unit normal $\mathbf n$ and offset $h$ from the sonar origin, a heading with unit direction $\mathbf u$ intersects the wall at the predicted range
 
@@ -181,6 +184,52 @@ $$
 r_{\mathrm{wall}} = \frac{h}{\mathbf n\cdot\mathbf u}.
 $$
 
-The code considers forward intersections on supported sections and retains existing bins near the nearest eligible prediction for each heading. A fit can be partial, and coherent multipath can support a wrong wall. [Pool coordinates](../visualization/pool_coordinates.hpp) uses opposing pairs to estimate displacement from the inferred pool centre. The available axes depend on which wall pairs are supported.
+The code considers forward intersections on supported sections and retains existing bins near the nearest eligible prediction for each heading. A fit can be partial, and coherent multipath can support a wrong wall. With a
+complete dimension-checked rectangle, nearby peaks observed in at least three
+headings can form an amber object candidate. Peaks outside the estimated pool
+or too close to its walls are excluded. In-pool ghosts can still appear.
+During route playback, the viewer uses the simulated displacement between the
+last accepted pose and the new pose as an odometry input. When the centre
+estimate disagrees with this motion beyond the tolerance, the viewer rejects
+the update and shows raw returns. Restarting the route after a rejection or
+applying a new scene allows reacquisition. All 400 headings in a snapshot share
+one scene time. The viewer distributes headings across up to eight CPU workers.
+Each worker writes to distinct heading slots, and the reference intensity and
+wall fit are calculated once from the completed array in heading order.
+[Pool coordinates](../visualization/pool_coordinates.hpp) uses opposing pairs
+to estimate displacement from the inferred pool centre. The available axes
+depend on which wall pairs are supported.
 
-[Wavefront playback](../visualization/wavefront.cpp) samples a separate geometric front by folding propagation into the rectangular box at time $t$. It visualizes one-way propagation and specular direction changes. The return-path view instead follows accepted echo polylines, with each arrival timed by its total path length. Visual playback time and physical travel time have separate scales. The model uses homogeneous water, an ideal box and illustrative reflection and particle coefficients. Calibration, interference and moving-vehicle acquisition are outside its scope.
+The viewer transforms each accepted observation into a pool-centred XY frame.
+Nearest one-to-one matches update a track's location and increase its
+persistence score as `q ← q + 0.30(1 − q)`. A miss with clear view multiplies the
+score by 0.92. Occlusion, an out-of-range target or unreliable positioning uses
+0.998. The occlusion heuristic looks for a candidate at least 0.8 m closer and
+within 0.75 m laterally of the line toward the remembered object. The first
+confirmation requires the threshold and
+at least three consecutive detections. An established track stays visible down
+to 25 percentage points below the confirmation threshold (minimum 20%) and
+expires after twelve clear-view misses or 160 total misses since its last hit.
+The matching radius grows from 1.1 m to at most 1.6 m over ten misses. A
+reacquired observation gets 65% weight in the location update, compared with
+35% for uninterrupted observations. The viewer reprojects the track using the
+last reliable pool centre and simulated
+odometry. The score is uncalibrated. A remembered marker is shown separately
+from a current confirmation. Wall masking requires a fresh match at the full
+threshold and a second viewpoint at least 0.35 m away.
+Only tracks at least 0.90 m from the known boundaries can mask wall-fit peaks
+within 0.55 m of their predicted positions. The worker keeps the unmasked fit
+unless it is missing or inconsistent and the masked retry passes the
+position-continuity check. Object extraction still sees the original peaks.
+
+Accuracy is evaluated after tracking. Visible tracks, including remembered
+tracks, are paired one-to-one with simulated boxes using distance to their XY
+footprints, with a 1 m gate. The reported error is planar distance from the
+track point to the actual box centre. The running mean weights each matched
+scan observation equally. Unmatched tracks are counted separately. The tracker
+does not receive box identities or positions from this evaluation.
+
+[Wavefront playback](../visualization/wavefront.cpp) samples a separate geometric front by folding propagation into the rectangular box at time $t$. It visualizes one-way propagation and specular direction changes. Empty pools
+use analytic folding. With boxes, front rays step through the same collision
+query as the echo core. Mesh links connect only compatible reflection branches
+with an unobstructed chord. Box positions are frozen per emission. The return-path view instead follows accepted echo polylines, with each arrival timed by its total path length. Visual playback time and physical travel time have separate scales. The model uses homogeneous water, an ideal box and illustrative reflection and particle coefficients. Calibration, interference and moving-vehicle acquisition are outside its scope.

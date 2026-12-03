@@ -83,6 +83,52 @@ axes. With the boxes, position errors were 0.13 m at the centre, 17.49 m with
 a box in front of the end wall, and 19.42 m near a corner. The three control
 scans were within 1.04 cm. The six-box preset has no recorded result here.
 
+## Known-size comparison
+
+Append `--known-size` to a benchmark command to match the viewer's
+dimension-constrained wall-pair search. The benchmark fits each scan
+independently, so these results do not use the route playback position guard.
+
+| Balanced suite | Two-axis estimates | Largest returned error |
+| --- | ---: | ---: |
+| Normal pool | 12/12 | 2.02 cm |
+| Three boxes (obstacle scenes only) | 3/3 | 33.21 cm |
+| Six boxes (obstacle scenes only) | 1/3 | 33.21 cm |
+
+The three-box centre, behind-box and corner errors were 13.10 cm, 0.22 cm and
+33.21 cm respectively. The two incomplete six-box cases returned one axis.
+These runs used local Windows GCC 16.2 builds. They test simulated stationary
+scenes and do not score the object candidates.
+
+## Receiver-effects trial
+
+Balanced used known pool dimensions and the same stationary test poses.
+The trial used the viewer preset (0.65 speckle, 1e-14 mean noise per bin).
+Worst errors are conditional on the filter returning both axes.
+
+| Receiver effects | Normal positions | Normal worst | Three-box positions | Three-box worst |
+| --- | ---: | ---: | ---: | ---: |
+| Off | 12/12 | 2.02 cm | 3/3 | 33.21 cm |
+| Seed 42 | 12/12 | 2.45 cm | 2/3 | 1.70 cm |
+| Seed 43 | 12/12 | 9.28 cm | 1/3 | 1.69 cm |
+
+Fewer completed positions in the noisy three-box scenes matter more than the
+smaller error among the survivors. These two seeds describe a synthetic trial.
+They do not establish Ping360 noise levels or object-detection accuracy.
+
+## Persistent-object trial
+
+A local replay visited every third figure-eight waypoint, skipping invalid poses.
+Balanced used known pool dimensions, the receiver-effects preset with seed 42,
+and the existing motion check in both arms. It compared disabling object masks
+with the normal 75% threshold. Position availability and worst error were
+unchanged in this replay. Three boxes gave 37 positions in 39 scans (worst
+19.33 cm), and six boxes gave 34 in 37 (worst 26.74 cm). The six-box run
+confirmed a track on one scan. The masked retry recovered no positions.
+These results establish a baseline, not a positioning improvement. Next,
+compare consecutive waypoint scans and score the persistent candidates against
+known obstacle geometry.
+
 ## Reproduce
 
 Run from `sonar simulering` with CMake and a C++17 compiler. The benchmark runs

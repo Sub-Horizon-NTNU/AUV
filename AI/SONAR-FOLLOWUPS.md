@@ -13,8 +13,20 @@ The present simulator is an inspectable geometric model for a stationary Ping360
 
 1. Measure runtime first. Use a release-style build and the same pool, pose, ray counts, particle count and range bins. Time one ping, the 400-heading computation, CSV writing, inference and texture updates separately. Track elapsed time and allocations alongside the resulting profiles.
 2. Reuse pose-local data within a scan. The fixed particle cloud, local particle directions and ranges, and the rotation basis can be computed once per pose/configuration. The current per-ping API can stay usable on its own, with a separate prepared context only if profiling warrants it.
-3. If computing 400 independent headings dominates, parallelize by heading with deterministic output order. Keep CSV I/O and rendering outside the workers. Compare numerical results with the serial path before relying on timings.
-4. If triangle meshes become the bottleneck, benchmark a bounding-volume hierarchy for first intersections and return visibility. Cerqueira et al. use GPU rasterization for first hits and selectively trace later reflections. HoloOcean groups nearby visible surfaces before estimating multipath. Consider these approaches after measuring mesh traversal and choosing which echoes must be preserved. [Cerqueira et al.](https://arxiv.org/html/2001.03539) · [Potokar et al.](https://robots.et.byu.edu/jmangelson/pubs/2022/Potokar22iros.pdf)
+3. The viewer now parallelizes the 400 headings across up to eight CPU workers and reduces the profiles in heading order. A fixed-seed regression test compares profiles and wall masks between one and four workers. On the 12-logical-core Windows development PC, `RelWithDebInfo` and the default 10 × 5 × 3 m pool gave 49.4 / 40.5 / 35.7 / 33.7 ms per snapshot at 1 / 2 / 4 / 8 workers with no boxes. With 15 boxes (five configured to move), the result was 91.5 / 87.3 / 71.6 / 69.2 ms. Each value is the median of four runs after one warm-up, with receiver noise and speckle enabled. The timing includes inference and excludes drawing and uploads.
+4. `update_sonar_texture` uploads one byte per heading and range bin when the scan or display inputs change. The fragment shader in `visualization/view.cpp` projects the polar samples, takes the neighbouring-bin maximum and applies the colour map. The estimator remains on the CPU. On Windows with an RTX 3080 at 2560 × 1600, the median of three `--benchmark-frames 240 --route --estimated` runs went from 1.61 to 1.49 ms/frame in total CPU render submission. The timer excludes frame wait. Compare the same scene and window size when measuring further changes. [OpenGL specification](https://registry.khronos.org/OpenGL/specs/gl/glspec43.core.pdf)
+5. For heavier scenes, benchmark first-hit intersections and volume scattering before porting them. GPU first-hit/range-bin work is naturally parallel, while specular paths with different bounce counts tend to diverge. If triangle meshes dominate, benchmark a bounding-volume hierarchy. Cerqueira et al. use GPU rasterization for first hits and selectively trace later reflections. HoloOcean groups nearby visible surfaces before estimating multipath. [Cerqueira et al.](https://arxiv.org/html/2001.03539) · [Potokar et al.](https://robots.et.byu.edu/jmangelson/pubs/2022/Potokar22iros.pdf)
+
+Diffuse and particle returns now check beam eligibility before searching boxes
+for occlusion. Uniform water with no current accumulates full-bin weights from
+each ray's range endpoint, with separate contributions for partial bins. For a
+single-worker, 400-heading scan in the 50 × 25 × 3 m example with 512 point
+scatterers and receiver effects, before/after median times were 248/180 ms with
+15 boxes (five moving) and 180/176 ms without boxes. Each median used five runs
+after one warm-up. On heading 17 with boxes, exported echo and path CSVs matched
+byte for byte. Volume-bin values differed by up to 2.9 × 10⁻¹⁴ relative due to
+the changed summation order. A pose-local cache of point scatterers and fan
+geometry is a candidate for a follow-up profile.
 
 ## Validation beyond the pool
 
