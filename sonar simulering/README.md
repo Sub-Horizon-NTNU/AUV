@@ -114,7 +114,18 @@ Compare the selected ping's paths with a cached 400-angle simulated sonar image:
 | Draft `−` / `+`, then `Apply draft` | Change pool dimensions, sonar position, receive range or maximum outward contacts together. Invalid drafts retain the last valid simulation and show an error. |
 | `Reload config`; Escape | Reload the supplied file (or API defaults without one); Escape cancels movement/closes overlays before exiting the window. |
 
-Draft edits are not saved to the config file. Orientation and other settings remain configurable through the file. The inspector shows total path, displayed range (`path / 2`), physical return time in milliseconds and contact information.
+Choose **Settings → Saved → Save current setup** to keep the applied scene,
+receiver, object filter, route and display settings. Apply draft edits before
+saving. Each save creates a dated entry. Use **Newer**, **Older** and **Load selected**
+to switch between them. The newest saved setup is loaded on startup via
+**Sonar: Visualize** or when launching the viewer without arguments. An explicit
+`--config` uses that scene unless `--restore-saved` is also supplied. Routes
+remain paused after loading. On Windows, saved setups are local `.cfg` files
+under `%LOCALAPPDATA%/Sonar/saved-setups`.
+
+Orientation and other settings remain configurable through the config file.
+The inspector shows total path, displayed range (`path / 2`), physical return
+time in milliseconds and contact information.
 
 `Align sonar` applies the inverse full sonar pose so geometry matches the sonar image. TX/RX stays fixed on screen, and the scale is based on the projected pool span and receiver range. Selecting 3D or Side exits alignment. 3D remains a free pool-frame camera with posed sonar axes, not an aligned 3D view. Axis colours are X red, Y green and Z blue. Sparse wavefront arrows show actual propagation direction: cyan before reflection, amber afterward, with only the wall-normal component reversed. Arrow length is a display glyph, not energy, pressure, a front normal or wake. `--align-sonar` selects the aligned startup view for QA.
 
@@ -145,9 +156,56 @@ Estimated-pool `Relaxed`, `Balanced` (default) and `Strict` change evidence thre
 
 `Play route` requests stationary 400-angle snapshots at 120 fixed-depth waypoints. Select **Ellipse**, **Figure eight**, **Wall pass** or **Zigzag** with the route selector before or during playback. The route requests a waypoint every 0.2 s and skips poses that intersect a box or bring the aperture too close. A CPU worker computes one snapshot at a time. If it falls behind, the next request uses the latest waypoint. Pause and manual Move discard pending results. The route demonstrates successive poses; each snapshot describes one fixed pose. Merge `cf95e33` passed 7/7 CTest in the optimized Windows `build-vscode` build and rendered a 1000×700 route smoke test. The fixture offsets above apply only to their recorded revision and simulated scenes.
 
+In **Play**, switch **Scripted route** to **Steer by estimate** to follow the
+waypoints using two-axis sonar fixes. After the first fix, commanded movement
+supplies dead reckoning during missing or rejected fixes. The mode uses a fixed
+known heading. **Playback settings → Motion bias** applies a 3% distance bias
+and a 2° direction offset to simulated movement only. Dashed, cyan and amber
+paths show the planned route, simulated movement and navigation estimate.
+Route error is measured once the initial approach ends. Live-test CSV rows
+record the waypoint, navigation position, fix status and route error.
+Applying scene settings resumes an active estimated route. When the pose and
+pool frame stay the same, it can reuse the previous navigation position until
+another fix arrives. If a box blocks a command, the simulator tries shorter
+or sideways moves and pauses if none are clear.
+
+In **Playback settings**, the scan button switches from a simultaneous
+snapshot to **By angle** at 25, 50, 75 or 100% of a revolution. The timed model
+uses contiguous headings ending at the current head angle. It assigns each
+ping a pose from a nominal motion of 0.20 m/s and 0.5°/s yaw during the
+window, with obstacle positions held fixed within that window. The filter
+projects the returns into the final ping frame using these exact simulated
+pose offsets. The head and ping timestamps share a range-dependent cadence
+interpolated from Blue Robotics' Ethernet timings. At 50 m the nominal full
+revolution is 33 s. Scan CPU time is a separate measurement.
+
+Choose **Compare motion** after a **By angle** capture to show the same pings
+side by side. The raw view uses each ping's measured bearing and range. The
+corrected view projects all returns into the last ping's frame, using the
+same range, gain and span. Neither comparison image uses the wall mask.
+
+Starting a timed route first holds the sonar still for a full calibration
+sweep. Movement begins after a valid two-axis fix. Subsequent timed windows
+use the selected coverage. When estimated steering gets one supported axis,
+it can correct that axis while propagating the other from commanded motion.
+**Playback settings → Calibration** selects 400, 200 or 100 pings over the
+same full revolution. The heading steps are 0.9°, 1.8° and 3.6°. If a coarse
+sweep lacks a reliable two-axis fix, calibration retries with 400 pings.
+At a 50 m receive range, the model budgets about 33, 16.5 and 8.3 seconds,
+respectively. Those times assume the same per-ping interval at each step size.
+Real head travel and link overhead can change the scan time.
+Use **Play → Sim speed** to cycle through 1×, 2×, 4×, 8× and 16×. Calibration,
+head rotation and route playback all use this multiplier. A 33-second
+simulated calibration takes about two seconds at 16×, plus computation time.
+
 ### Receiver effects
 
 Under **Settings → Receiver**, choose **Try receiver effects** and **Apply draft**.
+Use **Return profile: shaped** to add a causal 60 µs envelope response. It spreads
+the same mixed signal over later range samples and correlates adjacent noise
+samples when noise is enabled. Use **Raw returns → All** and **Profile** to
+inspect it. `receiver_pulse_shaping=1` enables it in a configuration file.
+The response is illustrative and has no measured Ping360 calibration.
 Speckle varies the strength of existing direct and multipath surface echoes,
 with short correlation across neighboring headings and range bins. Additive
 receiver noise raises the floor in **Raw returns → All**, including bins without
@@ -159,7 +217,7 @@ The preset uses `speckle_strength=0.65` (blend 0–1) and
 `receiver_noise_mean=1e-14` (mean relative energy per bin, range 0–1).
 `receiver_seed` is an unsigned seed (default 42). These are experimental
 stress-test settings. They modulate energy after tracing. The model leaves the
-water background and particle channel unchanged and omits coherent phase and
+water background and particle channel unchanged during speckle modulation and omits coherent phase and
 measured Ping360 electronics. The estimator sees combined profiles and
 estimates a noise floor from them. Live-test CSVs record these settings per row.
 At an unchanged pose and scene, if changing receiver effects reduces wall
@@ -171,8 +229,37 @@ not count as fresh position estimates.
 
 ### Object tracking
 
-Use **Estimated pool**, then **Settings → Object filter** to set the score
-needed for an orange track marker. The default is 75%. At that setting an
+Use **Estimated pool**, then **Settings → Object filter** to choose **Echo**,
+**Shadow** or **Echo + shadow**. Shadow modes look for a
+sustained drop in the mixed profile inside a full wall fit. Purple diamonds
+are shadow-only candidates and cyan diamonds mark paired echoes and shadows.
+Shadow modes keep experimental tracks out of wall-fit feedback. Live-test
+CSV values for `object_evidence` are 0 for Echo, 1 for Shadow and 2 for both.
+Adjacent shadow edges must form a continuous front at compatible ranges. The
+candidate stays on that front. Shadow-only tracks require observations from
+viewpoints at least 0.35 m apart with a bearing change of at least 8°.
+
+**Locate nearest precisely** pauses the route and selects the nearest freshly
+confirmed track or candidate supported by both echo and shadow. It uses a
+stationary wall fit, a shorter receive range where possible, and three
+21-heading sector measurements with 1200 range samples. The sector pulse is
+at most 40 µs. The mode requires a consistent echo within 25 cm across the
+repeats. The cross marks the apparent reflecting point and the status reports
+repeat spread. Locating the object centre needs additional shape evidence or
+another viewpoint.
+
+**Short-pulse rescan** keeps the 360° sweep for wall localisation and rescans
+sectors around up to eight object candidates at half the pulse length. The
+rescan also halves the signal energy at equal transmit power. Noise uses the
+same receiver settings. Only sector candidates close to a broad-sweep candidate
+feed the tracker in this mode. Both sweeps use the same simulated scene pose.
+In **Profile**, select a rescanned heading and the combined channel to compare
+the broad (grey) and short (white) profiles. Live-test CSV rows record both
+pulse lengths and the number of rescanned headings. At 50 m with 1200 bins,
+each bin spans about 4.2 cm. Use the playback TX-width control to test a pulse
+wide enough to span multiple bins, such as 120 µs in the reference pool.
+
+The object threshold sets the score needed for an orange track marker. The default is 75%. At that setting an
 object starts showing after four consecutive matched observations. Repeated
 frames or changes of head angle within the same cached scan add no evidence.
 Play a route or use **Move sonar** to acquire new viewpoints. Applying a new

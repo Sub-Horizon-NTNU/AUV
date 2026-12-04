@@ -12,10 +12,18 @@ namespace viewer {
 
 using ScanProfiles = std::array<std::vector<sonar::RangeBin>, 400>;
 enum class FilterStrength { Relaxed, Balanced, Strict };
+enum class ObjectEvidence { Echo, Shadow, Combined };
 using PointXY = std::array<double, 2>;
+struct HeadingPose {
+    PointXY origin{}; // Ping origin in the scan-end sonar frame.
+    double yaw_deg{};
+    double time_s{}; // Relative to the last ping.
+};
+using HeadingPoses = std::array<HeadingPose, 400>;
 inline constexpr double object_exclusion_radius_m = 0.55;
 
 struct InferenceOptions {
+    const HeadingPoses *heading_poses{};
     // Apparent-range extent c*transmit_duration/2, in metres. Peak clusters use
     // leading edges; this width is retained as conservative range uncertainty.
     double pulse_width_m{0.015};
@@ -27,6 +35,7 @@ struct InferenceOptions {
     double relative_support_fraction{0.85};
     double global_support_fraction{0.25};
     double retention_width_scale{1.25};
+    ObjectEvidence object_evidence{ObjectEvidence::Echo};
     // Zero in both slots selects unconstrained fitting. Known dimensions contain no pose.
     std::array<double, 2> pool_size_m{};
     // Optional sonar-local masks for wall fitting only. Object detection still sees all peaks.
@@ -63,6 +72,15 @@ struct EstimatedWall {
 struct EstimatedObject {
     std::array<double, 2> center_xy_m{};
     unsigned support_angles{};
+    bool echo_supported{true};
+    bool shadow_supported{};
+};
+
+struct TrackObservation {
+    PointXY point;
+    bool shadow_only{};
+    TrackObservation(PointXY position, bool shadow = false) : point(position), shadow_only(shadow) {}
+    TrackObservation(double x, double y) : point{x, y} {}
 };
 
 // Tracking runs once per new acquisition, in a shared pool-centred XY frame.
@@ -75,13 +93,16 @@ struct ObjectTrack {
     unsigned clear_misses{};
     bool corroborated_view{};
     double best_confidence{}; // Highest score earned over at least three consecutive hits.
+    bool shadow_only{};
+    bool shadow_view_diverse{};
     bool visible(double threshold) const;
     bool confirmed(double threshold) const {
-        return misses == 0 && best_confidence >= threshold && confidence >= threshold;
+        return misses == 0 && visible(threshold) && confidence >= threshold;
     }
 };
 
-void update_object_tracks(std::vector<ObjectTrack> &tracks, const std::vector<PointXY> &observations,
+void update_object_tracks(std::vector<ObjectTrack> &tracks,
+                          const std::vector<TrackObservation> &observations,
                           PointXY view_xy_m, bool registered = true, double range_m = 50);
 
 struct PoolEstimate {
@@ -118,5 +139,7 @@ void retain_previous_walls(PoolEstimate &current, const PoolEstimate &previous,
  * Malformed/non-finite/negative input or invalid options throw std::invalid_argument.
  */
 PoolEstimate infer_pool(const ScanProfiles &profiles, const InferenceOptions &options = {});
+std::vector<EstimatedObject> infer_sector_objects(const ScanProfiles &profiles,
+    const PoolEstimate &broad_estimate, const InferenceOptions &options);
 
 } // namespace viewer

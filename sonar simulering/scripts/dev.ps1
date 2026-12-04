@@ -176,7 +176,7 @@ try {
     if ($Action -eq 'View') {
         Push-Location $projectRoot
         try {
-            Invoke-Checked (Join-Path $buildRoot 'sonar_viewer.exe') @('--config', (Join-Path $projectRoot 'examples\pool.cfg'))
+            Invoke-Checked (Join-Path $buildRoot 'sonar_viewer.exe') @('--config', (Join-Path $projectRoot 'examples\pool.cfg'), '--restore-saved')
         } finally { Pop-Location }
     } elseif ($Action -eq 'Test') {
         Invoke-Checked $tools.CTest @('--test-dir', $buildRoot, '--output-on-failure')

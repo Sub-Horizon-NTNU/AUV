@@ -11,6 +11,7 @@ namespace sonar {
 /// Unknown/duplicate keys and malformed values throw std::invalid_argument.
 Config read_config(std::istream &input);
 Config read_config(const std::filesystem::path &path);
+void write_config(std::ostream &output, const Config &config);
 
 /// Streams one or more pings to three CSV files. Refuses to overwrite existing files.
 /// I/O errors throw std::runtime_error; previously written files can be partial on failure.

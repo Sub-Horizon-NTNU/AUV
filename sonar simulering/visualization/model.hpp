@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -20,8 +21,10 @@ namespace viewer {
 enum class Projection { Perspective, Top, Side };
 enum class Channel { Combined, Direct, Multipath, Volume };
 enum class RoutePattern { Ellipse, FigureEight, WallPass, Zigzag };
-enum class SettingsTab { Pool, Scattering, Current, Receiver, ObjectFilter };
+enum class SettingsTab { Pool, Scattering, Current, Receiver, ObjectFilter, Saved };
 enum class TransportTab { Play, Settings, Coords };
+enum class RouteControl { Scripted, Estimated };
+std::filesystem::path setup_directory();
 
 // Owns the immutable launch geometry and physical age of one displayed emission.
 struct EmittedFront {
@@ -36,16 +39,39 @@ struct WallTrackingPrior {
     std::vector<PointXY> objects_local;
 };
 
+struct SectorRescan {
+    ScanProfiles profiles;
+    unsigned headings{};
+    double pulse_us{};
+};
+
+struct SweepCapture {
+    HeadingPoses poses;
+    unsigned headings{};
+    double window_seconds{};
+};
+
+struct PreciseObjectFix {
+    PointXY point;
+    double spread_m{};
+    bool shadow_corroborated{};
+};
+
+double ping360_heading_interval(const sonar::Settings &settings);
+
 // A worker builds this value from copied inputs without accessing Model or graphics.
 struct ScanSnapshot {
     sonar::Config config;
     unsigned angle_grad{};
     FilterStrength strength{FilterStrength::Balanced};
+    unsigned stationary_step{1};
     sonar::Ping ping;
     ScanProfiles profiles;
     std::vector<sonar::Vec3> particles;
     double reference{};
     PoolEstimate estimate;
+    SectorRescan sector;
+    std::optional<SweepCapture> sweep;
     bool used_object_prior{};
     GeometricWavefront wavefront;
 };
@@ -53,7 +79,10 @@ struct ScanSnapshot {
 ScanSnapshot build_scan_snapshot(sonar::Config config, unsigned angle_grad,
                                  FilterStrength strength,
                                  const std::optional<WallTrackingPrior> &prior = std::nullopt,
-                                 unsigned scan_workers = 0);
+                                 unsigned scan_workers = 0,
+                                 ObjectEvidence evidence = ObjectEvidence::Echo,
+                                 bool short_rescan = false, unsigned coverage_percent = 0,
+                                 bool compensate_motion = true, unsigned stationary_step = 1);
 
 // Owns a selected ping and all 400 stationary scan profiles. Display changes reuse the scan.
 struct ObjectMatch {
@@ -104,6 +133,15 @@ struct LiveTest {
     double worst_error_m{};
 };
 
+struct NavigationSample {
+    sonar::Vec3 actual;
+    sonar::Vec3 estimated;
+    sonar::Vec3 target;
+    bool fresh_fix{};
+    bool motion_bias{};
+    bool approach{};
+};
+
 struct Model {
     sonar::Config config;
     sonar::Config draft;
@@ -134,13 +172,34 @@ struct Model {
     void stop_live_test();
     void load_latest_test(const std::filesystem::path &directory);
     FilterStrength filter_strength{FilterStrength::Balanced};
+    ObjectEvidence object_evidence{ObjectEvidence::Echo};
+    bool short_rescan{};
+    SectorRescan sector;
+    unsigned sweep_coverage{}; // Zero selects a stationary snapshot.
+    std::optional<SweepCapture> sweep;
+    unsigned scan_heading_step{1};
+    void set_sweep_coverage(unsigned percent);
+    double head_rate_grad_s() const;
+    std::optional<PreciseObjectFix> precise_fix;
+    void localize_nearest_object();
     TransportTab transport_tab{TransportTab::Play};
     static constexpr unsigned route_steps = 120;
     static constexpr double route_step_seconds = 0.2;
     bool route_playing{};
+    bool route_calibrating{};
+    double calibration_remaining_s{};
+    unsigned calibration_step{1};
+    unsigned active_calibration_step{1};
+    unsigned simulation_speed{1};
     RoutePattern route_pattern{RoutePattern::Ellipse};
+    RouteControl route_control{RouteControl::Scripted};
+    bool route_motion_bias{};
+    std::deque<NavigationSample> navigation_trail;
+    double route_worst_error_m{};
     void set_route_pattern(RoutePattern pattern);
+    void set_route_control(RouteControl control);
     bool estimated_pool{};
+    bool compare_motion{};
     Channel channel{Channel::Combined};
     double gain_db{};
     double dynamic_range_db{80};
@@ -173,6 +232,8 @@ struct Model {
     bool help_open{};
     bool camera_dragging{};
     bool settings_open{};
+    std::vector<std::filesystem::path> saved_setups;
+    std::size_t selected_setup{};
     bool details_open{};
     bool profile_open{};
     bool scan_playing{};
@@ -185,6 +246,9 @@ struct Model {
     bool apply(const sonar::Config &candidate, unsigned angle);
     bool move_stationary(sonar::Vec3 position);
     void reload();
+    void refresh_saved_setups(const std::filesystem::path &directory);
+    bool save_setup(const std::filesystem::path &directory);
+    bool load_setup(const std::filesystem::path &path);
     void change_angle(int delta);
     void set_angle(unsigned angle, bool manual = true);
     void advance_scan(double seconds);
@@ -192,6 +256,8 @@ struct Model {
     void set_channel(Channel new_channel);
     void set_estimated_pool(bool enabled);
     void set_filter_strength(FilterStrength strength);
+    void set_object_evidence(ObjectEvidence evidence);
+    void set_short_rescan(bool enabled);
     void set_route_playing(bool enabled);
     bool route_scan_pending() const;
     sonar::Vec3 route_waypoint(unsigned index) const;
@@ -222,35 +288,58 @@ struct Model {
     sonar::Vec3 pool_to_sonar(sonar::Vec3 position) const;
 
   private:
+    struct NavigationStep {
+        sonar::Vec3 command_position;
+        sonar::Vec3 target;
+        bool motion_bias{};
+        bool approach{};
+    };
     struct RouteRequest {
         sonar::Config config;
         unsigned angle_grad{};
         FilterStrength strength{};
+        ObjectEvidence evidence{};
         std::uint64_t generation{};
+        std::optional<NavigationStep> navigation;
+        bool short_rescan{};
+        unsigned sweep_coverage{};
     };
     struct PositionAnchor {
         std::array<double, 2> center;
         sonar::Vec3 pose;
         double yaw_deg;
+        sonar::Vec3 command_position;
     };
     std::optional<PositionAnchor> position_anchor;
     std::ofstream test_output;
     std::chrono::steady_clock::time_point test_started;
     void refresh_accuracy(bool count_sample);
+    void set_inference_options(FilterStrength strength, ObjectEvidence evidence, bool use_rescan);
     void record_test_sample();
     unsigned route_index{};
+    unsigned calibration_start_heading{};
+    void start_calibration(unsigned step);
+    bool route_entering{};
+    void begin_route();
     double route_elapsed_s{};
     double route_obstacle_time_s{};
     std::uint64_t route_generation{};
     std::uint64_t route_job_generation{};
     std::optional<RouteRequest> pending_route;
+    std::optional<NavigationStep> route_job_navigation;
+    sonar::Vec3 route_command_position;
     // Never reset while running on a UI path. The future may join during Model destruction.
     std::future<ScanSnapshot> route_future;
     void invalidate_route_work();
     void install_snapshot(ScanSnapshot snapshot, bool preserve_playback,
-                          bool keep_tracking = false);
-    std::optional<PointXY> predicted_pool_center(const sonar::Config &next) const;
-    std::optional<WallTrackingPrior> wall_prior(const sonar::Config &next) const;
+                          bool keep_tracking = false,
+                          const std::optional<NavigationStep> &navigation = std::nullopt);
+    std::optional<PointXY> predicted_pool_center(const sonar::Config &next,
+        std::optional<sonar::Vec3> command_position = std::nullopt) const;
+    std::optional<WallTrackingPrior> wall_prior(const sonar::Config &next,
+        std::optional<sonar::Vec3> command_position = std::nullopt) const;
+    std::optional<sonar::Vec3> estimated_route_position() const;
+    std::optional<sonar::Vec3> try_route_motion(sonar::Config &next, sonar::Vec3 command) const;
     void advance_route(double seconds);
 };
 

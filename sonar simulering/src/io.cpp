@@ -3,6 +3,7 @@
 #include <charconv>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -60,11 +61,9 @@ std::ofstream output_file(const std::filesystem::path &path) {
     return stream;
 }
 
-} // namespace
-
-Config read_config(std::istream &input) {
-    Config config;
-    const std::map<std::string, double *> numbers{
+template <class Scene>
+auto numeric_fields(Scene &config) {
+    return std::map<std::string, decltype(&config.pool.length_m)>{
         {"pool_length_m", &config.pool.length_m},
         {"pool_width_m", &config.pool.width_m},
         {"pool_depth_m", &config.pool.depth_m},
@@ -94,7 +93,11 @@ Config read_config(std::istream &input) {
         {"obstacle_time_s", &config.obstacle_time_s},
         {"receiver_radius_m", &config.settings.receiver_radius_m},
     };
-    const std::map<std::string, unsigned *> counts{
+}
+
+template <class Scene>
+auto count_fields(Scene &config) {
+    return std::map<std::string, decltype(&config.obstacle_count)>{
         {"obstacle_count", &config.obstacle_count},
         {"moving_obstacle_count", &config.moving_obstacle_count},
         {"obstacle_seed", &config.obstacle_seed},
@@ -105,8 +108,17 @@ Config read_config(std::istream &input) {
         {"volume_scatterers", &config.settings.volume_scatterers},
         {"volume_seed", &config.settings.volume_seed},
         {"receiver_seed", &config.settings.receiver_seed},
+        {"receiver_pulse_shaping", &config.settings.receiver_pulse_shaping},
         {"return_reflections", &config.settings.return_reflections},
     };
+}
+
+} // namespace
+
+Config read_config(std::istream &input) {
+    Config config;
+    const auto numbers = numeric_fields(config);
+    const auto counts = count_fields(config);
 
     std::set<std::string> seen;
     std::string line;
@@ -172,6 +184,23 @@ Config read_config(const std::filesystem::path &path) {
         return read_config(input);
     } catch (const std::exception &error) {
         throw std::invalid_argument(path.string() + ": " + error.what());
+    }
+}
+
+void write_config(std::ostream &output, const Config &config) {
+    validate(config);
+    output << std::setprecision(std::numeric_limits<double>::max_digits10);
+    for (const auto &[key, value] : numeric_fields(config)) {
+        output << key << '=' << *value << '\n';
+    }
+    for (const auto &[key, value] : count_fields(config)) {
+        output << key << '=' << *value << '\n';
+    }
+    output << "surface_model=" << (config.settings.surface_model == SurfaceModel::Roughness ? "roughness" : "legacy")
+           << "\nreturn_model=" << (config.settings.return_model == ReturnModel::ReceiverPaths ? "receiver_paths" : "reciprocal")
+           << '\n';
+    if (!output) {
+        throw std::runtime_error("failed while writing configuration");
     }
 }
 

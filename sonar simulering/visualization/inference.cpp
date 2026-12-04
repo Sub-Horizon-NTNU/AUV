@@ -4,7 +4,9 @@
 #include <bitset>
 #include <cmath>
 #include <deque>
+#include <functional>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -39,6 +41,10 @@ struct Orientation {
 
 double total(const sonar::RangeBin &bin) {
     return bin.combined_intensity();
+}
+
+HeadingPose heading_pose(const InferenceOptions &options, unsigned angle) {
+    return options.heading_poses ? (*options.heading_poses)[angle] : HeadingPose{};
 }
 
 unsigned longest_run(const Support &support) {
@@ -219,8 +225,10 @@ std::vector<Point> peak_points(const ScanProfiles &profiles, const InferenceOpti
             }
             const double r =
                 std::max(options.minimum_range_m, profile[first].center_range_m - bin_width / 2);
-            const double bearing = angle * 0.9 * radians;
-            points.push_back({angle, r * std::cos(bearing), r * std::sin(bearing), first});
+            const auto pose = heading_pose(options, angle);
+            const double bearing = (angle * 0.9 + pose.yaw_deg) * radians;
+            points.push_back({angle, pose.origin[0] + r * std::cos(bearing),
+                              pose.origin[1] + r * std::sin(bearing), first});
             ++peaks;
         }
     }
@@ -510,6 +518,180 @@ std::vector<EstimatedObject> interior_objects(const std::vector<Point> &points,
     return objects;
 }
 
+std::vector<Point> shadow_edges(const ScanProfiles &profiles, const PoolEstimate &estimate,
+                                const InferenceOptions &options) {
+    std::vector<Point> points;
+    const double bin_width = estimate.bin_width_m;
+    const auto window = static_cast<std::size_t>(std::clamp(std::ceil(0.35 / bin_width), 3.0, 1201.0));
+    const auto peak_radius = static_cast<std::size_t>(
+        std::clamp(std::ceil(options.pulse_width_m / bin_width), 1.0, static_cast<double>(window)));
+    const double boundary_margin = std::max(0.30, 3 * estimate.range_uncertainty_m);
+    for (unsigned angle = 0; angle < profiles.size(); ++angle) {
+        const auto &profile = profiles[angle];
+        if (profile.empty() || window > profile.size() / 4) {
+            continue;
+        }
+        const auto pose = heading_pose(options, angle);
+        const double bearing = (angle * 0.9 + pose.yaw_deg) * radians;
+        const double x = std::cos(bearing), y = std::sin(bearing);
+        double wall_range = profile.back().center_range_m;
+        for (const auto &wall : estimate.walls) {
+            const double incidence = wall.normal_x * x + wall.normal_y * y;
+            if (incidence > 0) {
+                const double offset = wall.offset_m - wall.normal_x * pose.origin[0] - wall.normal_y * pose.origin[1];
+                wall_range = std::min(wall_range, offset / incidence);
+            }
+        }
+        std::vector<double> signal;
+        signal.reserve(profile.size());
+        for (const auto &bin : profile) {
+            const double range = std::max(1.0, bin.center_range_m);
+            signal.push_back(total(bin) * range * range);
+        }
+        // Suppress narrow bright echoes before looking for a sustained background step.
+        const auto minima = window_extrema(signal, peak_radius, std::less<double>{});
+        const auto background = window_extrema(minima, peak_radius, std::greater<double>{});
+        std::vector<double> prefix(background.size() + 1);
+        std::partial_sum(background.begin(), background.end(), prefix.begin() + 1);
+        double best_drop = 0;
+        std::size_t best = 0;
+        for (std::size_t edge = 2 * window; edge + 2 * window <= profile.size(); ++edge) {
+            if (profile[edge - 2 * window].center_range_m < options.minimum_range_m) {
+                continue;
+            }
+            if (profile[edge + 2 * window - 1].center_range_m > wall_range - boundary_margin) {
+                break;
+            }
+            const double before = std::min(prefix[edge] - prefix[edge - window],
+                                           prefix[edge - window] - prefix[edge - 2 * window]);
+            const double near_after = prefix[edge + window] - prefix[edge];
+            const double far_after = prefix[edge + 2 * window] - prefix[edge + window];
+            const double after = std::max(near_after, far_after);
+            const double drop = before - after;
+            if (after < 0.55 * before && drop > best_drop) {
+                best_drop = drop;
+                best = edge;
+            }
+        }
+        if (best_drop > 0) {
+            const double r = profile[best].center_range_m - bin_width / 2;
+            points.push_back({angle, pose.origin[0] + r * x, pose.origin[1] + r * y, best});
+        }
+    }
+    if (!points.empty()) {
+        const auto last_bin = std::max_element(points.begin(), points.end(), [](const auto &a, const auto &b) {
+            return a.leading_bin < b.leading_bin;
+        })->leading_bin;
+        std::vector<std::array<unsigned, 4>> by_range(last_bin + 1);
+        for (const auto &point : points) {
+            ++by_range[point.leading_bin][point.angle / 100];
+        }
+        const auto radius = static_cast<std::size_t>(std::clamp(std::ceil(0.25 / bin_width), 1.0, 1200.0));
+        points.erase(std::remove_if(points.begin(), points.end(), [&](const auto &point) {
+            std::array<unsigned, 4> support{};
+            const auto begin = point.leading_bin > radius ? point.leading_bin - radius : 0;
+            const auto end = std::min(last_bin, point.leading_bin + radius);
+            for (auto bin = begin; bin <= end; ++bin) {
+                for (unsigned quadrant = 0; quadrant < support.size(); ++quadrant) {
+                    support[quadrant] += by_range[bin][quadrant];
+                }
+            }
+            // Floor and surface geometry can produce a nearly fixed-range drop in
+            // several quadrants. A local object shadows a limited angular sector.
+            return std::count_if(support.begin(), support.end(), [](unsigned n) { return n >= 12; }) >= 3 &&
+                   std::accumulate(support.begin(), support.end(), 0U) >= 75;
+        }), points.end());
+    }
+    return points;
+}
+
+std::vector<EstimatedObject> shadow_fronts(const std::vector<Point> &edges,
+                                           const PoolEstimate &estimate,
+                                           const InferenceOptions &options) {
+    if (edges.size() < 3) {
+        return {};
+    }
+    const auto gap = [](const Point &a, const Point &b) { return (b.angle + 400 - a.angle) % 400; };
+    const auto range = [](const Point &p) { return std::hypot(p.x, p.y); };
+    const auto connected = [&](const Point &a, const Point &b) {
+        const auto bearings = gap(a, b);
+        const double cross_range = std::min(range(a), range(b)) * bearings * 0.9 * radians;
+        const double slack = std::max(0.12, 2 * estimate.range_uncertainty_m);
+        return bearings <= 2 && std::abs(range(a) - range(b)) <= slack + 1.2 * cross_range;
+    };
+    // Unwrap at a discontinuity so a front can cross heading zero.
+    std::size_t start = 0;
+    while (start < edges.size() && connected(edges[(start + edges.size() - 1) % edges.size()], edges[start])) {
+        ++start;
+    }
+    if (start == edges.size()) {
+        return {}; // A ring around the sonar is not a localized shadow.
+    }
+    const auto edge = [&](std::size_t index) -> const Point & { return edges[(start + index) % edges.size()]; };
+    const double span_limit = std::max(2.0, 0.18 * std::min(options.pool_size_m[0], options.pool_size_m[1]));
+    std::vector<EstimatedObject> objects;
+    for (std::size_t first = 0; first < edges.size();) {
+        std::size_t end = first + 1;
+        while (end < edges.size() && connected(edge(end - 1), edge(end))) {
+            ++end;
+        }
+        const auto count = end - first;
+        const auto &a = edge(first), &b = edge(end - 1);
+        const auto angular_span = gap(a, b) + 1;
+        if (count >= 3 && 4 * count >= 3 * angular_span && angular_span <= 100 &&
+            std::hypot(a.x - b.x, a.y - b.y) <= span_limit) {
+            const auto middle = first + count / 2;
+            std::array ranges{range(edge(middle - 1)), range(edge(middle)), range(edge(middle + 1))};
+            std::sort(ranges.begin(), ranges.end());
+            const double bearing = std::atan2(edge(middle).y, edge(middle).x);
+            objects.push_back({{ranges[1] * std::cos(bearing), ranges[1] * std::sin(bearing)},
+                               static_cast<unsigned>(count), false, true});
+        }
+        first = end;
+    }
+    std::stable_sort(objects.begin(), objects.end(), [](const auto &a, const auto &b) {
+        return a.support_angles > b.support_angles;
+    });
+    if (objects.size() > 20) {
+        objects.resize(20);
+    }
+    return objects;
+}
+
+std::vector<EstimatedObject> estimate_objects(const ScanProfiles &profiles,
+                                              const std::vector<Point> &echoes,
+                                              const PoolEstimate &estimate,
+                                              const InferenceOptions &options) {
+    if (options.object_evidence == ObjectEvidence::Echo) {
+        return interior_objects(echoes, estimate, options);
+    }
+    if (options.pool_size_m[0] == 0 || estimate.status != PoolInferenceStatus::SupportedRectangle) {
+        return {};
+    }
+    const auto shadows = shadow_fronts(shadow_edges(profiles, estimate, options), estimate, options);
+    auto objects = options.object_evidence == ObjectEvidence::Combined
+                       ? interior_objects(echoes, estimate, options) : std::vector<EstimatedObject>{};
+    const double match_distance = std::max(0.5, 3 * estimate.range_uncertainty_m);
+    for (const auto &shadow : shadows) {
+        auto best = objects.end();
+        double best_distance = match_distance;
+        for (auto it = objects.begin(); it != objects.end(); ++it) {
+            const double distance = std::hypot(it->center_xy_m[0] - shadow.center_xy_m[0],
+                                               it->center_xy_m[1] - shadow.center_xy_m[1]);
+            if (it->echo_supported && !it->shadow_supported && distance < best_distance) {
+                best = it;
+                best_distance = distance;
+            }
+        }
+        if (best != objects.end()) {
+            best->shadow_supported = true;
+        } else {
+            objects.push_back(shadow);
+        }
+    }
+    return objects;
+}
+
 void retain_wall_echoes(const ScanProfiles &profiles, const InferenceOptions &options,
                         double range, PoolEstimate &result) {
     const double tolerance = std::max(0.04, 2 * result.bin_width_m);
@@ -518,7 +700,11 @@ void retain_wall_echoes(const ScanProfiles &profiles, const InferenceOptions &op
         std::fill(mask.begin(), mask.end(), 0);
     }
     for (unsigned angle = 0; angle < 400; ++angle) {
-        const double bearing = angle * 0.9 * radians;
+        if (profiles[angle].empty()) {
+            continue;
+        }
+        const auto pose = heading_pose(options, angle);
+        const double bearing = (angle * 0.9 + pose.yaw_deg) * radians;
         const double x = std::cos(bearing), y = std::sin(bearing);
         double nearest = std::numeric_limits<double>::infinity(), radial_tolerance = 0;
         for (const auto &wall : result.walls) {
@@ -526,11 +712,13 @@ void retain_wall_echoes(const ScanProfiles &profiles, const InferenceOptions &op
             if (incidence <= 0.15) {
                 continue;
             }
-            const double distance = wall.offset_m / incidence;
+            const double offset = wall.offset_m - wall.normal_x * pose.origin[0] - wall.normal_y * pose.origin[1];
+            const double distance = offset / incidence;
             if (distance < options.minimum_range_m || distance > range || distance >= nearest) {
                 continue;
             }
-            const double tangent = -wall.normal_y * x * distance + wall.normal_x * y * distance;
+            const double tangent = -wall.normal_y * (pose.origin[0] + x * distance) +
+                                   wall.normal_x * (pose.origin[1] + y * distance);
             const auto coordinate = [&](const std::array<double, 2> &p) {
                 return -wall.normal_y * p[0] + wall.normal_x * p[1];
             };
@@ -604,11 +792,12 @@ bool PoolEstimate::retains(unsigned angle_grad, std::size_t bin) const {
 
 bool ObjectTrack::visible(double threshold) const {
     // Hysteresis: once promoted, a track can survive a modest drop in evidence.
-    return best_confidence >= threshold && confidence >= std::max(0.20, threshold - 0.25);
+    return (!shadow_only || shadow_view_diverse) && best_confidence >= threshold &&
+           confidence >= std::max(0.20, threshold - 0.25);
 }
 
 void update_object_tracks(std::vector<ObjectTrack> &tracks,
-                          const std::vector<PointXY> &observations, PointXY view,
+                          const std::vector<TrackObservation> &observations, PointXY view,
                           bool registered, double range_m) {
     constexpr double duplicate_radius_m = 0.45;
     const auto distance = [](PointXY a, PointXY b) {
@@ -627,7 +816,7 @@ void update_object_tracks(std::vector<ObjectTrack> &tracks,
         const double match_radius_m = track.best_confidence > 0
             ? 1.1 + 0.05 * std::min(track.misses, 10U) : 0.8;
         for (std::size_t o = 0; o < observations.size(); ++o) {
-            const auto gap = distance(tracks[t].center_xy_m, observations[o]);
+            const auto gap = distance(tracks[t].center_xy_m, observations[o].point);
             if (gap <= match_radius_m) {
                 pairs.push_back({gap, t, o});
             }
@@ -643,7 +832,17 @@ void update_object_tracks(std::vector<ObjectTrack> &tracks,
         }
         matched[pair.track] = used[pair.observation] = true;
         auto &track = tracks[pair.track];
-        const auto &point = observations[pair.observation];
+        const auto &observation = observations[pair.observation];
+        const auto &point = observation.point;
+        track.shadow_only &= observation.shadow_only;
+        const bool moved = distance(view, track.first_view_xy_m) >= 0.35;
+        if (track.shadow_only && !track.shadow_view_diverse && moved) {
+            const PointXY a{point[0] - track.first_view_xy_m[0], point[1] - track.first_view_xy_m[1]};
+            const PointXY b{point[0] - view[0], point[1] - view[1]};
+            const double lengths = std::hypot(a[0], a[1]) * std::hypot(b[0], b[1]);
+            track.shadow_view_diverse = lengths > 0 && a[0] * b[0] + a[1] * b[1] <=
+                                        std::cos(8 * radians) * lengths;
+        }
         const double update_weight = track.misses > 0 ? 0.65 : 0.35;
         for (unsigned axis = 0; axis < 2; ++axis) {
             track.center_xy_m[axis] += update_weight * (point[axis] - track.center_xy_m[axis]);
@@ -655,7 +854,7 @@ void update_object_tracks(std::vector<ObjectTrack> &tracks,
         if (track.consecutive_hits >= 3) {
             track.best_confidence = std::max(track.best_confidence, track.confidence);
         }
-        track.corroborated_view |= distance(view, track.first_view_xy_m) >= 0.35;
+        track.corroborated_view |= moved;
     }
     for (std::size_t i = 0; i < tracks.size(); ++i) {
         if (!matched[i]) {
@@ -666,7 +865,8 @@ void update_object_tracks(std::vector<ObjectTrack> &tracks,
             // A nearer return along the line of sight can hide a stationary target.
             // Use observed candidates, never the simulator's obstacle identities.
             const bool occluded = distance_m > 0 && std::any_of(
-                observations.begin(), observations.end(), [&](PointXY foreground) {
+                observations.begin(), observations.end(), [&](const TrackObservation &observation) {
+                    const auto &foreground = observation.point;
                     const double x = foreground[0] - view[0], y = foreground[1] - view[1];
                     const double along = (x * ox + y * oy) / distance_m;
                     const double lateral = std::abs(x * oy - y * ox) / distance_m;
@@ -686,9 +886,15 @@ void update_object_tracks(std::vector<ObjectTrack> &tracks,
                  }), tracks.end());
     for (std::size_t i = 0; registered && i < observations.size() && tracks.size() < 40; ++i) {
         if (!used[i] && std::none_of(tracks.begin(), tracks.end(), [&](const auto &track) {
-                return distance(track.center_xy_m, observations[i]) < duplicate_radius_m;
+                return distance(track.center_xy_m, observations[i].point) < duplicate_radius_m;
             })) {
-            tracks.push_back({observations[i], view, 0.30, 1, 0, 0, false});
+            ObjectTrack track;
+            track.center_xy_m = observations[i].point;
+            track.first_view_xy_m = view;
+            track.confidence = 0.30;
+            track.consecutive_hits = 1;
+            track.shadow_only = observations[i].shadow_only;
+            tracks.push_back(track);
         }
     }
 }
@@ -700,8 +906,25 @@ void retain_previous_walls(PoolEstimate &current, const PoolEstimate &previous,
     current.held_walls = true;
     current.objects.clear();
     current.message = "Holding the previous wall fit at the same pose; filtering the new returns.";
-    const double range = current.bin_width_m * static_cast<double>(profiles.front().size());
+    const auto profile = std::find_if(profiles.begin(), profiles.end(), [](const auto &p) { return !p.empty(); });
+    const double range = profile == profiles.end() ? 0 : current.bin_width_m * static_cast<double>(profile->size());
     retain_wall_echoes(profiles, options, range, current);
+}
+
+std::vector<EstimatedObject> infer_sector_objects(const ScanProfiles &profiles,
+    const PoolEstimate &broad_estimate, const InferenceOptions &options) {
+    if (broad_estimate.status != PoolInferenceStatus::SupportedRectangle) {
+        return {};
+    }
+    double bin_width = 0, range = 0;
+    const auto echoes = peak_points(profiles, options, bin_width, range);
+    PoolEstimate sector_frame;
+    sector_frame.status = broad_estimate.status;
+    sector_frame.walls = broad_estimate.walls;
+    sector_frame.bin_width_m = bin_width;
+    sector_frame.range_uncertainty_m = bin_width + options.pulse_width_m;
+    return bin_width > 0 ? estimate_objects(profiles, echoes, sector_frame, options)
+                         : std::vector<EstimatedObject>{};
 }
 
 PoolEstimate infer_pool(const ScanProfiles &profiles, const InferenceOptions &options) {
@@ -735,10 +958,14 @@ PoolEstimate infer_pool(const ScanProfiles &profiles, const InferenceOptions &op
     }
     const double tolerance = std::max(0.04, 2 * result.bin_width_m);
     const double pair_tolerance = size_tolerance(result.bin_width_m, options.pulse_width_m);
+    double fit_range = range;
+    for (const auto &point : points) {
+        fit_range = std::max(fit_range, std::hypot(point.x, point.y));
+    }
     Orientation best;
     for (unsigned degree = 0; degree < 90; ++degree) {
         const auto candidate =
-            evaluate_orientation(points, degree * radians, range, tolerance, pair_tolerance, options);
+            evaluate_orientation(points, degree * radians, fit_range, tolerance, pair_tolerance, options);
         if (candidate.score > best.score) {
             best = candidate;
         }
@@ -746,7 +973,7 @@ PoolEstimate infer_pool(const ScanProfiles &profiles, const InferenceOptions &op
     const double coarse = best.angle_rad;
     for (int quarter = -4; quarter <= 4; ++quarter) {
         const auto candidate =
-            evaluate_orientation(points, coarse + quarter * radians / 4, range, tolerance, pair_tolerance, options);
+            evaluate_orientation(points, coarse + quarter * radians / 4, fit_range, tolerance, pair_tolerance, options);
         if (candidate.score > best.score) {
             best = candidate;
         }
@@ -795,7 +1022,7 @@ PoolEstimate infer_pool(const ScanProfiles &profiles, const InferenceOptions &op
                            "estimate, not truth."
                          : "Partial rectangular-pool evidence; unsupported walls omitted.";
     retain_wall_echoes(profiles, options, range, result);
-    result.objects = interior_objects(observations, result, options);
+    result.objects = estimate_objects(profiles, observations, result, options);
     return result;
 }
 

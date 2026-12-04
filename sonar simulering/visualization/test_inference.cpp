@@ -318,6 +318,58 @@ void known_pool_and_objects() {
           "an incompatible pool size must not produce a position from the same echoes");
 }
 
+void shadows_from_mixed_profiles() {
+    const RectangleFixture fixture;
+    auto scan = synthetic(fixture, 0.03, false, false);
+    for (unsigned angle = 0; angle < scan.size(); ++angle) {
+        const auto wall_range = fixture.arrival(angle).first;
+        for (auto &bin : scan[angle]) {
+            if (bin.center_range_m < wall_range) {
+                // Deliberately use the noise channel to verify that inference only sees the sum.
+                const double r = std::max(1.0, bin.center_range_m);
+                bin.receiver_noise = 1e-3 / (r * r);
+            }
+        }
+    }
+    viewer::InferenceOptions options;
+    options.pool_size_m = {8, 6};
+    options.object_evidence = viewer::ObjectEvidence::Shadow;
+    const auto control = viewer::infer_pool(scan, options);
+    check(control.walls.size() == 4 && control.objects.empty(),
+          "a known wall cutting off uniform background is not an interior shadow");
+    for (unsigned angle : {397U, 398U, 399U, 0U, 1U, 2U, 3U}) {
+        for (auto &bin : scan[angle]) {
+            if (bin.center_range_m >= 2.0) {
+                bin.receiver_noise *= 0.1;
+            }
+        }
+    }
+    const auto shadow = viewer::infer_pool(scan, options);
+    check(shadow.objects.size() == 1 && shadow.objects.front().shadow_supported &&
+              !shadow.objects.front().echo_supported &&
+              std::abs(shadow.objects.front().center_xy_m[0] - 2.0) < 0.10,
+          "a shadow can yield a candidate across heading zero without an object echo");
+    for (unsigned angle : {397U, 398U, 399U, 0U, 1U, 2U, 3U}) {
+        pulse(scan[angle], 2.0, 0.03, 0.5, 0);
+    }
+    options.object_evidence = viewer::ObjectEvidence::Combined;
+    const auto combined = viewer::infer_pool(scan, options);
+    check(combined.objects.size() == 1 && combined.objects.front().shadow_supported &&
+              combined.objects.front().echo_supported,
+          "an echo and colocated shadow yield one corroborated candidate");
+
+    std::vector<viewer::ObjectTrack> tracks;
+    const std::vector<viewer::TrackObservation> observations{{viewer::PointXY{2, 0}, true}};
+    for (unsigned i = 0; i < 5; ++i) {
+        viewer::update_object_tracks(tracks, observations, {0.15 * i, 0});
+    }
+    check(tracks.size() == 1 && !tracks.front().visible(0.75),
+          "repeat shadow evidence along the same bearing cannot confirm a track");
+    viewer::update_object_tracks(tracks, observations, {0.6, 0.6});
+    check(tracks.front().confirmed(0.75),
+          "a consistent shadow front from a different bearing confirms the existing track");
+}
+
 void object_persistence_and_wall_masks() {
     std::vector<viewer::ObjectTrack> tracks;
     for (unsigned frame = 0; frame < 4; ++frame) {
@@ -373,6 +425,7 @@ int main() {
         configurable_strength_and_disjoint_runs();
         olympic_pool_with_particle_clutter();
         known_pool_and_objects();
+        shadows_from_mixed_profiles();
         object_persistence_and_wall_masks();
         std::cout << "PASS: signal-only rectangular prior, stronger ghosts, scatter, channel-sum "
                      "invariance, partial/empty abstention, long pulses and large-pool clutter\n";

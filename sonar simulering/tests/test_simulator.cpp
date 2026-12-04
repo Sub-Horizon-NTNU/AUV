@@ -284,10 +284,26 @@ void receiver_effects() {
     check(changed_echo && noise_only_bins > 0 && changed_noise,
           "speckle modulates echoes, noise fills empty bins and a new seed changes the signal");
 
-    std::istringstream input("speckle_strength=0.65\nreceiver_noise_mean=1e-14\nreceiver_seed=83\n");
+    auto shaped_config = single_ray();
+    shaped_config.settings.receiver_pulse_shaping = 1;
+    const auto shaped = sonar::simulate_ping(shaped_config, 0);
+    bool extends_pulse = false;
+    for (std::size_t i = 0; i < clean.profile.size(); ++i) {
+        if (clean.profile[i].direct_intensity == 0 && shaped.profile[i].direct_intensity > 0) {
+            extends_pulse = true;
+            check(clean.profile[i].center_range_m > clean.echoes.front().apparent_range_m,
+                  "causal shaping only extends the tail of the received pulse");
+        }
+    }
+    check(extends_pulse && shaped.echoes.size() == clean.echoes.size(),
+          "shaping changes the measured profile while preserving geometric paths");
+    near(profile_energy(shaped, false), profile_energy(clean, false), "unit-area receiver response");
+
+    std::istringstream input("speckle_strength=0.65\nreceiver_noise_mean=1e-14\nreceiver_seed=83\n"
+                             "receiver_pulse_shaping=1\n");
     const auto parsed = sonar::read_config(input);
     check(parsed.settings.speckle_strength == 0.65 && parsed.settings.receiver_noise_mean == 1e-14 &&
-              parsed.settings.receiver_seed == 83,
+              parsed.settings.receiver_seed == 83 && parsed.settings.receiver_pulse_shaping == 1,
           "receiver effect settings round trip through the config parser");
 }
 

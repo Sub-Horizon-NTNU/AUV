@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <ctime>
 #include <exception>
 #include <iomanip>
 #include <limits>
@@ -17,20 +19,32 @@
 namespace viewer {
 namespace {
 
-InferenceOptions inference_options(const sonar::Config &config, FilterStrength strength) {
+InferenceOptions inference_options(const sonar::Config &config, FilterStrength strength,
+                                  ObjectEvidence evidence, unsigned heading_step = 1) {
     const auto &settings = config.settings;
     InferenceOptions options;
     options.pulse_width_m = settings.sound_speed_m_s * settings.transmit_duration_us * 1e-6 / 2;
     options.minimum_range_m = sonar::minimum_range_m;
     options.set_strength(strength);
+    if (heading_step > 1) {
+        // Keep thresholds in actual observations while allowing the unsampled
+        // motor angles between consecutive pings to form one wall segment.
+        options.minimum_support_angles = std::max({8U, options.minimum_consecutive_angles,
+            (options.minimum_support_angles + heading_step - 1) / heading_step});
+        options.maximum_gap_angles += heading_step - 1;
+    }
+    options.object_evidence = evidence;
     options.pool_size_m = {config.pool.length_m, config.pool.width_m};
     return options;
 }
 
 PoolEstimate fit_pool(const ScanProfiles &profiles, const sonar::Config &config,
-                      FilterStrength strength, const std::vector<PointXY> &tracked = {}) {
-    auto options = inference_options(config, strength);
+                      FilterStrength strength, ObjectEvidence evidence,
+                      const std::vector<PointXY> &tracked = {}, const HeadingPoses *poses = nullptr,
+                      unsigned heading_step = 1) {
+    auto options = inference_options(config, strength, evidence, heading_step);
     options.tracked_objects = tracked;
+    options.heading_poses = poses;
     return infer_pool(profiles, options);
 }
 
@@ -38,7 +52,7 @@ bool receiver_changed_at_same_pose(const sonar::Config &old, const sonar::Config
     const auto &a = old.settings;
     const auto &b = next.settings;
     return (a.receiver_seed != b.receiver_seed || a.receiver_noise_mean != b.receiver_noise_mean ||
-            a.speckle_strength != b.speckle_strength) &&
+            a.speckle_strength != b.speckle_strength || a.receiver_pulse_shaping != b.receiver_pulse_shaping) &&
            old.pool.length_m == next.pool.length_m && old.pool.width_m == next.pool.width_m &&
            old.pool.depth_m == next.pool.depth_m &&
            sonar::length(old.pose.position_m - next.pose.position_m) == 0 &&
@@ -85,37 +99,227 @@ void record_object_error(LiveTest &test, double error_m) {
     test.objects_within_one_m += error_m <= 1 ? 1U : 0U;
 }
 
-} // namespace
-
-ScanSnapshot build_scan_snapshot(sonar::Config config, unsigned angle, FilterStrength strength,
-                                 const std::optional<WallTrackingPrior> &prior, unsigned scan_workers) {
-    ScanSnapshot snapshot;
-    snapshot.config = std::move(config);
-    snapshot.angle_grad = angle;
-    snapshot.strength = strength;
-    auto result = sonar::simulate_ping(snapshot.config, angle);
-    ScanProfiles profiles;
-    profiles[angle] = result.profile;
-    // Leave capacity for rendering, inference and other work. Each worker
-    // writes distinct headings; the selected heading is already available.
+unsigned scan_worker_count(unsigned requested = 0) {
     const unsigned hardware = std::thread::hardware_concurrency();
     const unsigned automatic = std::clamp(hardware > 2 ? hardware - 2 : 1U, 1U, 8U);
-    const unsigned workers = scan_workers == 0 ? automatic : std::clamp(scan_workers, 1U, 8U);
-    const auto trace_headings = [&](unsigned worker) {
-        for (unsigned heading = worker; heading < profiles.size(); heading += workers) {
-            if (heading != angle) {
-                profiles[heading] = sonar::simulate_ping(snapshot.config, heading).profile;
-            }
+    return requested == 0 ? automatic : std::clamp(requested, 1U, 8U);
+}
+
+sonar::Config config_at_heading(const sonar::Config &reference, const HeadingPose &pose) {
+    auto config = reference;
+    const auto offset = rotate_xy(pose.origin, reference.pose.yaw_deg);
+    config.pose.position_m = reference.pose.position_m + sonar::Vec3{offset[0], offset[1], 0};
+    config.pose.yaw_deg = std::remainder(reference.pose.yaw_deg + pose.yaw_deg, 360.0);
+    return config;
+}
+
+sonar::Ping inspect_heading(const sonar::Config &reference, const std::optional<SweepCapture> &sweep,
+                            const ScanProfiles &profiles, unsigned angle) {
+    if (profiles[angle].empty()) {
+        sonar::Ping ping;
+        ping.angle_grad = angle;
+        return ping;
+    }
+    return sonar::simulate_ping(sweep ? config_at_heading(reference, sweep->poses[angle]) : reference, angle);
+}
+
+constexpr char setup_version[] = "# sonar-viewer-setup 1 ";
+
+struct SavedViewerSettings {
+    unsigned filter{}, evidence{}, route{}, control{}, angle{}, channel{}, projection{}, coverage{}, speed{1}, calibration_step{1};
+    double threshold{}, gain{}, span{}, scan_speed{}, cycle{}, window{};
+    bool rescan{}, motion_bias{}, estimated{}, aligned{}, wavefront{}, all_returns{};
+    bool particles{}, loop{}, fade{};
+};
+
+SavedViewerSettings read_viewer_settings(const std::string &header) {
+    if (header.rfind(setup_version, 0) != 0) {
+        throw std::invalid_argument("Unsupported saved setup format.");
+    }
+    std::istringstream input(header.substr(sizeof(setup_version) - 1));
+    SavedViewerSettings options;
+    if (!(input >> options.filter >> options.evidence >> options.route >> options.control >> options.angle
+                >> options.channel >> options.projection >> options.threshold >> options.gain >> options.span
+                >> options.scan_speed >> options.cycle >> options.window >> options.rescan >> options.motion_bias
+                >> options.estimated >> options.aligned >> options.wavefront >> options.all_returns
+                >> options.particles >> options.loop >> options.fade)) {
+        throw std::invalid_argument("Incomplete viewer settings.");
+    }
+    const auto within = [](double value, double lower, double upper) {
+        return value >= lower && value <= upper;
+    };
+    input >> std::ws;
+    if (!input.eof() && !(input >> options.coverage)) {
+        throw std::invalid_argument("Invalid saved scan coverage.");
+    }
+    if (!input.eof()) {
+        input >> std::ws;
+        if (!input.eof() && !(input >> options.speed)) {
+            throw std::invalid_argument("Invalid saved simulation speed.");
+        }
+    }
+    if (!input.eof()) {
+        input >> std::ws;
+        if (!input.eof() && !(input >> options.calibration_step)) {
+            throw std::invalid_argument("Invalid saved calibration step.");
+        }
+    }
+    std::string extra;
+    if (input >> extra || options.filter > 2 || options.evidence > 2 || options.route > 3 ||
+        options.control > 1 || options.angle > 399 || options.channel > 3 || options.projection > 2 ||
+        options.coverage > 100 || options.speed == 0 || options.speed > 16 ||
+        (options.speed & (options.speed - 1)) != 0 ||
+        (options.calibration_step != 1 && options.calibration_step != 2 && options.calibration_step != 4) ||
+        !within(options.threshold, 0.35, 0.95) || !within(options.gain, -40, 60) ||
+        !within(options.span, 20, 120) || !within(options.scan_speed, 2, 80) ||
+        !within(options.cycle, 1, 30) || !within(options.window, 0, 100)) {
+        throw std::invalid_argument("Viewer settings out of range.");
+    }
+    return options;
+}
+
+template <class Trace>
+void trace_headings(std::size_t count, unsigned workers, Trace trace) {
+    workers = static_cast<unsigned>(std::min<std::size_t>(count, workers));
+    if (workers == 0) {
+        return;
+    }
+    const auto work = [&](unsigned worker) {
+        for (std::size_t index = worker; index < count; index += workers) {
+            trace(index);
         }
     };
     std::vector<std::future<void>> jobs;
     jobs.reserve(workers - 1);
     for (unsigned worker = 1; worker < workers; ++worker) {
-        jobs.push_back(std::async(std::launch::async, trace_headings, worker));
+        jobs.push_back(std::async(std::launch::async, work, worker));
     }
-    trace_headings(0);
+    work(0);
     for (auto &job : jobs) {
         job.get();
+    }
+}
+
+void capture_sector(ScanProfiles &profiles, const sonar::Config &config,
+                    const std::vector<unsigned> &headings, unsigned workers, double energy_ratio) {
+    trace_headings(headings.size(), workers, [&](std::size_t index) {
+        const auto heading = headings[index];
+        auto profile = sonar::simulate_ping(config, heading).profile;
+        // At equal transmit power signal energy scales with pulse duration.
+        // Receiver noise is independent of the pulse duration.
+        for (auto &bin : profile) {
+            bin.direct_intensity *= energy_ratio;
+            bin.multipath_intensity *= energy_ratio;
+            bin.volume_intensity *= energy_ratio;
+        }
+        profiles[heading] = std::move(profile);
+    });
+}
+
+SectorRescan scan_object_sectors(const sonar::Config &config, FilterStrength strength,
+                                 ObjectEvidence evidence, PoolEstimate &estimate, unsigned workers) {
+    SectorRescan sector;
+    if (estimate.objects.empty() || config.settings.transmit_duration_us <= 1) {
+        return sector;
+    }
+    auto seeds = estimate.objects;
+    std::stable_sort(seeds.begin(), seeds.end(), [](const auto &a, const auto &b) {
+        const bool a_both = a.echo_supported && a.shadow_supported;
+        const bool b_both = b.echo_supported && b.shadow_supported;
+        return a_both == b_both ? a.support_angles > b.support_angles : a_both;
+    });
+    seeds.resize(std::min<std::size_t>(seeds.size(), 8));
+    std::array<bool, 400> selected{};
+    constexpr double turn = 6.28318530717958647692;
+    for (const auto &seed : seeds) {
+        const double angle = std::atan2(seed.center_xy_m[1], seed.center_xy_m[0]);
+        const int heading = static_cast<int>(std::lround(angle * 400 / turn));
+        for (int offset = -7; offset <= 7; ++offset) {
+            selected[static_cast<std::size_t>((heading + offset + 400) % 400)] = true;
+        }
+    }
+    std::vector<unsigned> headings;
+    for (unsigned heading = 0; heading < selected.size(); ++heading) {
+        if (selected[heading]) {
+            headings.push_back(heading);
+        }
+    }
+    auto short_config = config;
+    auto &duration = short_config.settings.transmit_duration_us;
+    duration = std::max(1.0, duration / 2);
+    sector.pulse_us = duration;
+    sector.headings = static_cast<unsigned>(headings.size());
+    const double emitted_energy_ratio = duration / config.settings.transmit_duration_us;
+    capture_sector(sector.profiles, short_config, headings, workers, emitted_energy_ratio);
+    auto refined = infer_sector_objects(sector.profiles, estimate,
+                                       inference_options(short_config, strength, evidence));
+    const double gate = std::max(0.75, 4 * estimate.range_uncertainty_m);
+    refined.erase(std::remove_if(refined.begin(), refined.end(), [&](const auto &object) {
+        return std::none_of(seeds.begin(), seeds.end(), [&](const auto &seed) {
+            return point_distance(seed.center_xy_m, object.center_xy_m) <= gate;
+        });
+    }), refined.end());
+    estimate.objects = std::move(refined);
+    return sector;
+}
+
+} // namespace
+
+std::filesystem::path setup_directory() {
+    const char *local = std::getenv("LOCALAPPDATA");
+    return (local && *local ? std::filesystem::path(local) : std::filesystem::path("output")) /
+           "Sonar" / "saved-setups";
+}
+
+double ping360_heading_interval(const sonar::Settings &settings) {
+    // Illustrative interpolation of the vendor's Ethernet full-sweep timings.
+    const double fraction = (std::clamp(settings.max_range_m, 1.0, 50.0) - 1) / 49;
+    const double nominal = (3.42 + fraction * (33.0 - 3.42)) / 400;
+    return std::max(nominal, 2 * settings.max_range_m / settings.sound_speed_m_s);
+}
+
+ScanSnapshot build_scan_snapshot(sonar::Config config, unsigned angle, FilterStrength strength,
+                                 const std::optional<WallTrackingPrior> &prior, unsigned scan_workers,
+                                 ObjectEvidence evidence, bool short_rescan, unsigned coverage_percent,
+                                 bool compensate_motion, unsigned stationary_step) {
+    if (stationary_step != 1 && stationary_step != 2 && stationary_step != 4) {
+        throw std::invalid_argument("stationary heading step must be 1, 2 or 4");
+    }
+    ScanSnapshot snapshot;
+    snapshot.config = std::move(config);
+    snapshot.angle_grad = angle;
+    snapshot.strength = strength;
+    snapshot.stationary_step = coverage_percent ? 1 : stationary_step;
+    auto result = sonar::simulate_ping(snapshot.config, angle);
+    ScanProfiles profiles;
+    profiles[angle] = result.profile;
+    const unsigned workers = scan_worker_count(scan_workers);
+    if (coverage_percent) {
+        const unsigned count = 4 * std::clamp(coverage_percent, 1U, 100U);
+        const double interval = ping360_heading_interval(snapshot.config.settings);
+        auto &sweep = snapshot.sweep.emplace();
+        sweep.window_seconds = (count - 1) * interval;
+        trace_headings(count - 1, workers, [&](std::size_t index) {
+            const auto back = count - 1 - static_cast<unsigned>(index);
+            const auto heading = (angle + 400 - back) % 400;
+            const double time_s = -static_cast<double>(back) * interval;
+            auto &pose = sweep.poses[heading];
+            pose = {{0.20 * time_s, 0}, 0.5 * time_s, time_s};
+            try {
+                profiles[heading] = sonar::simulate_ping(config_at_heading(snapshot.config, pose), heading).profile;
+            } catch (const std::invalid_argument &) {
+                // An earlier pose may be outside the pool or inside an obstacle.
+            }
+        });
+        sweep.headings = static_cast<unsigned>(std::count_if(profiles.begin(), profiles.end(),
+            [](const auto &profile) { return !profile.empty(); }));
+    } else {
+        trace_headings(profiles.size() / stationary_step, workers, [&](std::size_t index) {
+            const auto heading = (angle + static_cast<unsigned>(index) * stationary_step) % 400;
+            if (heading != angle) {
+                profiles[heading] = sonar::simulate_ping(snapshot.config, heading).profile;
+            }
+        });
     }
     double reference = 0;
     for (const auto &profile : profiles) {
@@ -123,20 +327,25 @@ ScanSnapshot build_scan_snapshot(sonar::Config config, unsigned angle, FilterStr
             reference = std::max(reference, bin.combined_intensity());
         }
     }
-    auto fitted = fit_pool(profiles, snapshot.config, strength);
+    const auto *poses = snapshot.sweep && compensate_motion ? &snapshot.sweep->poses : nullptr;
+    auto fitted = fit_pool(profiles, snapshot.config, strength, evidence, {}, poses, snapshot.stationary_step);
     if (prior && !prior->objects_local.empty()) {
         const auto baseline = pool_coordinates(fitted).center_xy_m;
         const double tolerance = position_tolerance(fitted);
         // Keep a good unmasked solution. Try excluding confirmed objects only to
         // recover a missing or inconsistent position, and verify the result again.
         if (!baseline || point_distance(*baseline, prior->predicted_center) > tolerance) {
-            auto alternative = fit_pool(profiles, snapshot.config, strength, prior->objects_local);
+            auto alternative = fit_pool(profiles, snapshot.config, strength, evidence,
+                                        prior->objects_local, poses, snapshot.stationary_step);
             const auto center = pool_coordinates(alternative).center_xy_m;
             if (center && point_distance(*center, prior->predicted_center) <= tolerance) {
                 fitted = std::move(alternative);
                 snapshot.used_object_prior = true;
             }
         }
+    }
+    if (short_rescan) {
+        snapshot.sector = scan_object_sectors(snapshot.config, strength, evidence, fitted, workers);
     }
     auto cloud = sonar::volume_points(snapshot.config);
     auto front = make_wavefront(snapshot.config, angle);
@@ -178,19 +387,26 @@ void Model::invalidate_route_work() {
     pending_route.reset();
 }
 
-std::optional<PointXY> Model::predicted_pool_center(const sonar::Config &next) const {
+std::optional<PointXY> Model::predicted_pool_center(const sonar::Config &next,
+                                                   std::optional<sonar::Vec3> command_position) const {
     if (!position_anchor || std::abs(next.pose.roll_deg) > 1e-6 ||
         std::abs(next.pose.pitch_deg) > 1e-6) {
         return std::nullopt;
     }
     const auto previous_center = rotate_xy(position_anchor->center, position_anchor->yaw_deg);
-    const auto delta = next.pose.position_m - position_anchor->pose;
+    const auto delta = command_position ? *command_position - position_anchor->command_position
+                                        : next.pose.position_m - position_anchor->pose;
     return rotate_xy({previous_center[0] - delta.x, previous_center[1] - delta.y},
                      -next.pose.yaw_deg);
 }
 
-std::optional<WallTrackingPrior> Model::wall_prior(const sonar::Config &next) const {
-    const auto center = predicted_pool_center(next);
+std::optional<WallTrackingPrior> Model::wall_prior(const sonar::Config &next,
+                                                  std::optional<sonar::Vec3> command_position) const {
+    // Shadow evidence is experimental. Keep it out of wall-fit feedback while evaluating it.
+    if (object_evidence != ObjectEvidence::Echo) {
+        return std::nullopt;
+    }
+    const auto center = predicted_pool_center(next, command_position);
     if (!center) {
         return std::nullopt;
     }
@@ -216,7 +432,9 @@ void Model::set_object_threshold(double threshold) {
 }
 
 std::optional<PointXY> Model::track_on_image(const ObjectTrack &track) const {
-    const auto center = predicted_pool_center(config);
+    const auto command_position = route_control == RouteControl::Estimated
+        ? std::optional{route_command_position} : std::nullopt;
+    const auto center = predicted_pool_center(config, command_position);
     if (!track.visible(object_threshold) || !center) {
         return std::nullopt;
     }
@@ -332,7 +550,8 @@ void Model::refresh_accuracy(bool count_sample) {
     }
 }
 
-void Model::install_snapshot(ScanSnapshot snapshot, bool preserve_playback, bool keep_tracking) {
+void Model::install_snapshot(ScanSnapshot snapshot, bool preserve_playback, bool keep_tracking,
+                             const std::optional<NavigationStep> &navigation) {
     const double saved_progress = progress;
     const bool saved_playing = playing;
     const auto *previous = echo();
@@ -343,10 +562,13 @@ void Model::install_snapshot(ScanSnapshot snapshot, bool preserve_playback, bool
     // A rotating head does not invalidate a stationary 400-angle scan. Refresh only
     // this small per-heading result if the head moved while the worker was busy.
     if (preserve_playback && snapshot.angle_grad != ping.angle_grad) {
-        snapshot.ping = sonar::simulate_ping(snapshot.config, ping.angle_grad);
-        snapshot.wavefront = make_wavefront(snapshot.config, ping.angle_grad);
+        snapshot.ping = inspect_heading(snapshot.config, snapshot.sweep, snapshot.profiles, ping.angle_grad);
+        const auto pose = snapshot.sweep ? config_at_heading(snapshot.config, snapshot.sweep->poses[ping.angle_grad])
+                                        : snapshot.config;
+        snapshot.wavefront = make_wavefront(snapshot.ping.profile.empty() ? snapshot.config : pose, ping.angle_grad);
     }
     const auto displacement = snapshot.config.pose.position_m - config.pose.position_m;
+    precise_fix.reset();
     const bool new_observation = scan_revision == 0 || (!keep_tracking && !preserve_playback) ||
         sonar::length(displacement) >= 0.01 ||
         snapshot.config.obstacle_time_s != config.obstacle_time_s ||
@@ -355,22 +577,36 @@ void Model::install_snapshot(ScanSnapshot snapshot, bool preserve_playback, bool
     draft = next_draft;
     ping = std::move(snapshot.ping);
     scan = std::move(snapshot.profiles);
+    scan_heading_step = snapshot.stationary_step;
+    sweep = std::move(snapshot.sweep);
     scan_reference = snapshot.reference;
     particles = std::move(snapshot.particles);
     wavefront = std::move(snapshot.wavefront);
     estimate = std::move(snapshot.estimate);
+    sector = std::move(snapshot.sector);
     estimate_rejected = false;
     used_object_prior = snapshot.used_object_prior;
     if (!preserve_playback && !keep_tracking) {
         position_anchor.reset();
+        route_command_position = {};
+        navigation_trail.clear();
+        route_worst_error_m = 0;
         object_tracks.clear();
         scene_object_errors = {};
         scene_position_error_sum_m = 0;
         scene_position_worst_m = 0;
         scene_position_count = 0;
     }
+    if (navigation) {
+        route_command_position = navigation->command_position;
+    }
     const auto center = pool_coordinates(estimate).center_xy_m;
-    if (const auto prediction = predicted_pool_center(config); center && prediction) {
+    const bool unchanged_estimated_pose = keep_tracking && route_control == RouteControl::Estimated &&
+                                         sonar::length(displacement) == 0;
+    const auto command_position = navigation || unchanged_estimated_pose
+        ? std::optional{route_command_position} : std::nullopt;
+    const auto prediction = predicted_pool_center(config, command_position);
+    if (center && prediction) {
         estimate_rejected = point_distance(*center, *prediction) > position_tolerance(estimate);
     }
     if (estimate_rejected) {
@@ -379,10 +615,46 @@ void Model::install_snapshot(ScanSnapshot snapshot, bool preserve_playback, bool
         estimate.status = PoolInferenceStatus::Insufficient;
         estimate.message = "Position jump rejected; waiting for consistent wall evidence.";
     } else if (center) {
-        position_anchor = PositionAnchor{*center, config.pose.position_m, config.pose.yaw_deg};
+        position_anchor = PositionAnchor{*center, config.pose.position_m, config.pose.yaw_deg,
+                                         route_command_position};
+    } else if (navigation && sweep && prediction) {
+        for (const auto &axis : pool_coordinates(estimate).axes) {
+            if (axis) {
+                const auto &u = axis->axis;
+                const double correction = -axis->sonar_from_center_m -
+                                          ((*prediction)[0] * u[0] + (*prediction)[1] * u[1]);
+                if (std::abs(correction) <= position_tolerance(estimate)) {
+                    const PointXY corrected{(*prediction)[0] + correction * u[0],
+                                            (*prediction)[1] + correction * u[1]};
+                    position_anchor = PositionAnchor{corrected, config.pose.position_m,
+                                                     config.pose.yaw_deg, route_command_position};
+                }
+                break;
+            }
+        }
+    }
+    if (navigation) {
+        if (const auto estimated = estimated_route_position()) {
+            constexpr std::size_t trail_limit = 600;
+            if (navigation_trail.size() == trail_limit) {
+                navigation_trail.pop_front();
+            }
+            navigation_trail.push_back({config.pose.position_m, *estimated, navigation->target,
+                                        center.has_value() && !estimate_rejected,
+                                        navigation->motion_bias, navigation->approach});
+            if (navigation->approach) {
+                if (sonar::length(*estimated - navigation->target) <= 0.10) {
+                    route_entering = false;
+                    route_index = (route_index + 1) % route_steps;
+                }
+            } else {
+                route_worst_error_m = std::max(route_worst_error_m,
+                    sonar::length(config.pose.position_m - navigation->target));
+            }
+        }
     }
     if (new_observation) {
-        std::vector<PointXY> observations;
+        std::vector<TrackObservation> observations;
         PointXY view{};
         const bool registered = center && !estimate_rejected &&
                                 std::abs(config.pose.roll_deg) <= 1e-6 &&
@@ -393,7 +665,8 @@ void Model::install_snapshot(ScanSnapshot snapshot, bool preserve_playback, bool
             for (const auto &object : estimate.objects) {
                 const auto &p = object.center_xy_m;
                 const auto local = rotate_xy(p, config.pose.yaw_deg);
-                observations.push_back({local[0] + view[0], local[1] + view[1]});
+                observations.emplace_back(PointXY{local[0] + view[0], local[1] + view[1]},
+                                          object.shadow_supported && !object.echo_supported);
             }
         }
         update_object_tracks(object_tracks, observations, view, registered, config.settings.max_range_m);
@@ -424,7 +697,9 @@ void Model::install_snapshot(ScanSnapshot snapshot, bool preserve_playback, bool
         restart_playback();
     }
     error = false;
-    status = preserve_playback ? "Route demo: stationary scans update asynchronously; intermediate "
+    status = navigation ? "Estimated route: steering from sonar fixes and commanded displacement."
+             : sweep ? "Timed sweep cached. Compare motion shows the effect of pose correction."
+             : preserve_playback ? "Route demo: stationary scans update asynchronously; intermediate "
                                  "waypoints may be skipped."
                                : "400-angle stationary scan cached. Surface and particle models "
                                  "are uncalibrated approximations.";
@@ -463,7 +738,11 @@ void Model::start_live_test(const std::filesystem::path &directory) {
                        "speckle_strength,receiver_noise_mean,receiver_seed,object_threshold,"
                                 "used_object_prior,confirmed_objects_pool_xy_confidence,remembered_objects_pool_xy_confidence,"
                        "matched_objects,unmatched_tracks,object_error_sum_m,object_worst_error_m,"
-                       "box_id_error_m,held_walls\n";
+                       "box_id_error_m,held_walls,object_evidence,receiver_pulse_shaping,"
+                       "route_control,route_motion_bias,target_x_m,target_y_m,navigation_x_m,"
+                       "navigation_y_m,route_error_m,navigation_fresh_fix,route_approach,"
+                       "short_rescan,sector_headings,sector_pulse_us,broad_pulse_us,"
+                       "sweep_coverage_percent,captured_headings,sweep_window_s\n";
         record_test_sample();
     } catch (const std::exception &failure) {
         live_test.error = failure.what();
@@ -607,7 +886,23 @@ void Model::record_test_sample() {
     for (const auto &match : object_accuracy.matches) {
         test_output << match.box_id << ':' << match.error_m << '|';
     }
-    test_output << ',' << estimate.held_walls << '\n';
+    test_output << ',' << estimate.held_walls << ',' << static_cast<unsigned>(object_evidence)
+                << ',' << receiver.receiver_pulse_shaping << ',' << static_cast<unsigned>(route_control);
+    if (route_playing && route_control == RouteControl::Estimated && !navigation_trail.empty()) {
+        const auto &sample = navigation_trail.back();
+        test_output << ',' << sample.motion_bias << ',' << sample.target.x << ',' << sample.target.y
+                    << ',' << sample.estimated.x << ',' << sample.estimated.y << ',';
+        if (!sample.approach) {
+            test_output << sonar::length(sample.actual - sample.target);
+        }
+        test_output << ',' << sample.fresh_fix << ',' << sample.approach;
+    } else {
+        test_output << ",,,,,,,,";
+    }
+    test_output << ',' << short_rescan << ',' << sector.headings << ',' << sector.pulse_us
+                << ',' << receiver.transmit_duration_us << ',' << (sweep ? sweep_coverage : 0) << ','
+                << (sweep ? sweep->headings : 400 / scan_heading_step) << ','
+                << (sweep ? sweep->window_seconds : 0) << '\n';
     test_output.flush();
     if (!test_output) {
         live_test.error = "Local test write failed; recording stopped.";
@@ -623,20 +918,38 @@ void Model::record_test_sample() {
 }
 
 bool Model::apply(const sonar::Config &candidate, unsigned angle) {
-    set_route_playing(false);
+    const bool resume_estimated_route = (route_playing || route_calibrating) &&
+                                        route_control == RouteControl::Estimated;
+    const bool same_navigation_frame = route_control == RouteControl::Estimated &&
+        config.pool.length_m == candidate.pool.length_m && config.pool.width_m == candidate.pool.width_m &&
+        config.pool.depth_m == candidate.pool.depth_m && config.pose.yaw_deg == candidate.pose.yaw_deg &&
+        config.pose.pitch_deg == candidate.pose.pitch_deg && config.pose.roll_deg == candidate.pose.roll_deg &&
+        sonar::length(config.pose.position_m - candidate.pose.position_m) == 0;
+    const auto previous_navigation = same_navigation_frame
+        ? predicted_pool_center(config, route_command_position) : std::nullopt;
     try {
         const bool receiver_changed = scan_revision && receiver_changed_at_same_pose(config, candidate);
-        auto snapshot = build_scan_snapshot(candidate, angle, filter_strength);
+        auto snapshot = build_scan_snapshot(candidate, angle, filter_strength, {}, 0,
+                                            object_evidence, short_rescan, sweep_coverage);
         if (receiver_changed && !estimate.walls.empty()) {
             const auto center = pool_coordinates(snapshot.estimate).center_xy_m;
             const auto previous = pool_coordinates(estimate).center_xy_m;
             if (snapshot.estimate.walls.size() < estimate.walls.size() ||
                 (center && previous && point_distance(*center, *previous) > position_tolerance(estimate))) {
-                retain_previous_walls(snapshot.estimate, estimate, snapshot.profiles,
-                                      inference_options(candidate, filter_strength));
+                auto options = inference_options(candidate, filter_strength, object_evidence);
+                options.heading_poses = snapshot.sweep ? &snapshot.sweep->poses : nullptr;
+                retain_previous_walls(snapshot.estimate, estimate, snapshot.profiles, options);
             }
         }
+        set_route_playing(false);
         install_snapshot(std::move(snapshot), false, receiver_changed);
+        if (previous_navigation && !pool_coordinates(estimate).center_xy_m) {
+            position_anchor = PositionAnchor{*previous_navigation, config.pose.position_m,
+                                             config.pose.yaw_deg, route_command_position};
+        }
+        if (resume_estimated_route) {
+            set_route_playing(true);
+        }
         return true;
     } catch (const std::exception &failure) {
         error = true;
@@ -661,7 +974,7 @@ bool Model::move_stationary(sonar::Vec3 position) {
     candidate.pose.position_m = position;
     try {
         auto snapshot = build_scan_snapshot(candidate, ping.angle_grad, filter_strength,
-                                            wall_prior(candidate));
+                                            wall_prior(candidate), 0, object_evidence, short_rescan, sweep_coverage);
         install_snapshot(std::move(snapshot), false, true);
         set_scan_playing(false);
         status =
@@ -686,6 +999,130 @@ void Model::reload() {
     }
 }
 
+void Model::refresh_saved_setups(const std::filesystem::path &directory) {
+    saved_setups.clear();
+    selected_setup = 0;
+    try {
+        if (std::filesystem::exists(directory)) {
+            for (const auto &entry : std::filesystem::directory_iterator(directory)) {
+                if (entry.is_regular_file() && entry.path().extension() == ".cfg") {
+                    saved_setups.push_back(entry.path());
+                }
+            }
+        }
+        std::sort(saved_setups.rbegin(), saved_setups.rend());
+    } catch (const std::exception &failure) {
+        error = true;
+        status = std::string("Could not list saved setups: ") + failure.what();
+    }
+}
+
+bool Model::save_setup(const std::filesystem::path &directory) {
+    std::filesystem::path partial;
+    try {
+        std::filesystem::create_directories(directory);
+        const auto now = std::chrono::system_clock::now();
+        const auto time = std::chrono::system_clock::to_time_t(now);
+        const auto *local = std::localtime(&time);
+        if (!local) {
+            throw std::runtime_error("Could not format the current time.");
+        }
+        std::ostringstream name;
+        const auto fraction = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch());
+        name << std::put_time(local, "%Y-%m-%d %H-%M-%S") << '.' << std::setfill('0')
+             << std::setw(3) << fraction.count() % 1000 << " (" << config.obstacle_count << " boxes)";
+        const auto stem = name.str();
+        auto path = directory / (stem + ".cfg");
+        for (unsigned suffix = 2; std::filesystem::exists(path) || std::filesystem::exists(path.string() + ".tmp");
+             ++suffix) {
+            path = directory / (stem + "~" + std::to_string(suffix) + ".cfg");
+        }
+        partial = path;
+        partial += ".tmp";
+        std::ofstream output(partial);
+        output.exceptions(std::ios::badbit | std::ios::failbit);
+        output << std::setprecision(std::numeric_limits<double>::max_digits10) << setup_version
+               << static_cast<unsigned>(filter_strength) << ' ' << static_cast<unsigned>(object_evidence) << ' '
+               << static_cast<unsigned>(route_pattern) << ' ' << static_cast<unsigned>(route_control) << ' '
+               << ping.angle_grad << ' ' << static_cast<unsigned>(channel) << ' '
+               << static_cast<unsigned>(projection) << ' ' << object_threshold << ' ' << gain_db << ' '
+               << dynamic_range_db << ' ' << scan_speed_grad_s << ' ' << playback_seconds << ' '
+               << simulation_window_ms << ' ' << short_rescan << ' ' << route_motion_bias << ' '
+               << estimated_pool << ' ' << sonar_aligned << ' ' << wavefront_mode << ' ' << all_returns << ' '
+               << show_particle_markers << ' ' << loop_playback << ' ' << transport_fade << ' '
+               << sweep_coverage << ' ' << simulation_speed << ' ' << calibration_step << '\n';
+        sonar::write_config(output, config);
+        output.close();
+        std::filesystem::rename(partial, path);
+        refresh_saved_setups(directory);
+        const auto saved = std::find(saved_setups.begin(), saved_setups.end(), path);
+        if (saved != saved_setups.end()) {
+            selected_setup = static_cast<std::size_t>(saved - saved_setups.begin());
+        }
+        error = false;
+        status = "Saved setup: " + path.stem().string();
+        return true;
+    } catch (const std::exception &failure) {
+        if (!partial.empty()) {
+            std::error_code ignored;
+            std::filesystem::remove(partial, ignored);
+        }
+        error = true;
+        status = std::string("Setup not saved: ") + failure.what();
+        return false;
+    }
+}
+
+bool Model::load_setup(const std::filesystem::path &path) {
+    try {
+        std::ifstream input(path);
+        std::string header;
+        if (!std::getline(input, header)) {
+            throw std::runtime_error("Cannot read the saved setup.");
+        }
+        const auto options = read_viewer_settings(header);
+        const auto candidate = sonar::read_config(input);
+        const auto strength = static_cast<FilterStrength>(options.filter);
+        const auto evidence = static_cast<ObjectEvidence>(options.evidence);
+        auto snapshot = build_scan_snapshot(candidate, options.angle, strength, {}, 0,
+                                            evidence, options.rescan, options.coverage);
+        set_route_playing(false);
+        set_scan_playing(false);
+        filter_strength = strength;
+        object_evidence = evidence;
+        route_pattern = static_cast<RoutePattern>(options.route);
+        route_control = static_cast<RouteControl>(options.control);
+        projection = static_cast<Projection>(options.projection);
+        channel = static_cast<Channel>(options.channel);
+        object_threshold = options.threshold;
+        gain_db = options.gain;
+        dynamic_range_db = options.span;
+        scan_speed_grad_s = options.scan_speed;
+        playback_seconds = options.cycle;
+        simulation_window_ms = options.window;
+        short_rescan = options.rescan;
+        sweep_coverage = options.coverage;
+        simulation_speed = options.speed;
+        calibration_step = options.calibration_step;
+        route_motion_bias = options.motion_bias;
+        estimated_pool = options.estimated;
+        sonar_aligned = options.aligned;
+        wavefront_mode = options.wavefront;
+        all_returns = options.all_returns;
+        show_particle_markers = options.particles;
+        loop_playback = options.loop;
+        transport_fade = options.fade;
+        move_sonar_mode = position_dragging = false;
+        install_snapshot(std::move(snapshot), false);
+        status = "Loaded setup: " + path.stem().string();
+        return true;
+    } catch (const std::exception &failure) {
+        error = true;
+        status = std::string("Setup not loaded: ") + failure.what();
+        return false;
+    }
+}
+
 void Model::change_angle(int delta) {
     const auto angle =
         static_cast<unsigned>((static_cast<int>(ping.angle_grad) + delta + 400) % 400);
@@ -693,8 +1130,12 @@ void Model::change_angle(int delta) {
 }
 
 void Model::set_angle(unsigned angle, bool manual) {
-    auto result = sonar::simulate_ping(config, angle);
-    auto front = make_wavefront(config, angle);
+    if (manual && route_calibrating) {
+        return;
+    }
+    auto result = inspect_heading(config, sweep, scan, angle);
+    const auto pose = sweep && !result.profile.empty() ? config_at_heading(config, sweep->poses[angle]) : config;
+    auto front = make_wavefront(pose, angle);
     wavefront = std::move(front);
     progress = 0;
     ping = std::move(result);
@@ -713,6 +1154,9 @@ void Model::set_angle(unsigned angle, bool manual) {
 }
 
 void Model::set_scan_playing(bool enabled) {
+    if (!enabled && route_calibrating) {
+        return;
+    }
     if (enabled && !scan_playing) {
         scan_phase_grad = ping.angle_grad;
         if (wavefront_mode && !emission_started) {
@@ -734,15 +1178,142 @@ void Model::advance_scan(double seconds) {
         return;
     }
     scan_speed_grad_s = std::clamp(scan_speed_grad_s, 2.0, 80.0);
-    scan_phase_grad = std::fmod(
-        scan_phase_grad + std::fmod(seconds, 400.0 / scan_speed_grad_s) * scan_speed_grad_s, 400.0);
-    const auto angle = static_cast<unsigned>(scan_phase_grad);
+    const double rate = head_rate_grad_s();
+    scan_phase_grad = std::fmod(scan_phase_grad + std::fmod(seconds, 400.0 / rate) * rate, 400.0);
+    auto angle = static_cast<unsigned>(scan_phase_grad);
+    if (route_calibrating) {
+        const auto offset = (angle + 400 - calibration_start_heading) % 400;
+        angle = (calibration_start_heading + (offset / active_calibration_step) * active_calibration_step) % 400;
+    }
     if (angle != ping.angle_grad) {
         const double saved_progress = progress;
         const bool saved_playing = playing;
         set_angle(angle, false);
         progress = saved_progress;
         playing = saved_playing;
+    }
+}
+
+double Model::head_rate_grad_s() const {
+    if (route_calibrating) {
+        return active_calibration_step / ping360_heading_interval(config.settings);
+    }
+    return sweep_coverage ? 1 / ping360_heading_interval(config.settings) : scan_speed_grad_s;
+}
+
+void Model::set_sweep_coverage(unsigned percent) {
+    const auto previous = sweep_coverage;
+    if (percent == previous) {
+        return;
+    }
+    sweep_coverage = std::min(percent, 100U);
+    if (!apply(config, ping.angle_grad)) {
+        sweep_coverage = previous;
+    }
+}
+
+void Model::localize_nearest_object() {
+    set_route_playing(false);
+    set_scan_playing(false);
+    playing = false;
+    precise_fix.reset();
+    try {
+        std::optional<PointXY> aim;
+        for (const auto &track : object_tracks) {
+            if (const auto p = track_on_image(track); p && track.confirmed(object_threshold) &&
+                (!aim || std::hypot((*p)[0], (*p)[1]) < std::hypot((*aim)[0], (*aim)[1]))) {
+                aim = p;
+            }
+        }
+        auto broad = build_scan_snapshot(config, ping.angle_grad, filter_strength, {}, 0,
+                                        ObjectEvidence::Combined);
+        if (broad.estimate.status != PoolInferenceStatus::SupportedRectangle) {
+            status = "Precision scan needs a complete stationary wall fit.";
+            return;
+        }
+        if (!aim) {
+            for (const auto &object : broad.estimate.objects) {
+                const auto &p = object.center_xy_m;
+                if (object.echo_supported && object.shadow_supported &&
+                    (!aim || std::hypot(p[0], p[1]) < std::hypot((*aim)[0], (*aim)[1]))) {
+                    aim = p;
+                }
+            }
+        }
+        if (!aim) {
+            status = "Precision scan needs a confirmed track or a matching echo and shadow.";
+            return;
+        }
+        const double distance = std::hypot((*aim)[0], (*aim)[1]);
+        auto focused = config;
+        auto &settings = focused.settings;
+        settings.max_range_m = std::min(settings.max_range_m, distance + std::max(1.5, distance * 0.25));
+        settings.range_samples = 1200;
+        settings.transmit_duration_us = std::min(settings.transmit_duration_us, 40.0);
+        const double energy_ratio = settings.transmit_duration_us / config.settings.transmit_duration_us;
+        constexpr double steps_per_radian = 200 / 3.14159265358979323846;
+        const auto bearing = static_cast<int>(std::lround(std::atan2((*aim)[1], (*aim)[0]) * steps_per_radian));
+        std::vector<unsigned> headings;
+        for (int offset = -10; offset <= 10; ++offset) {
+            headings.push_back(static_cast<unsigned>((bearing + offset + 400) % 400));
+        }
+        const auto options = inference_options(focused, FilterStrength::Strict, ObjectEvidence::Combined);
+        std::array<std::vector<EstimatedObject>, 3> observations;
+        const auto workers = scan_worker_count();
+        for (auto &sample : observations) {
+            ScanProfiles profiles;
+            capture_sector(profiles, focused, headings, workers, energy_ratio);
+            sample = infer_sector_objects(profiles, broad.estimate, options);
+            sample.erase(std::remove_if(sample.begin(), sample.end(), [&](const auto &object) {
+                return !object.echo_supported || object.support_angles < 5 ||
+                       point_distance(object.center_xy_m, *aim) > 1;
+            }), sample.end());
+            if (sample.empty()) {
+                status = "Precision scan found no consistent echo in the selected sector.";
+                return;
+            }
+            ++settings.receiver_seed;
+        }
+        double best_score = std::numeric_limits<double>::infinity();
+        std::optional<PreciseObjectFix> fix;
+        for (const auto &a : observations[0]) {
+            for (const auto &b : observations[1]) {
+                const double first_gap = point_distance(a.center_xy_m, b.center_xy_m);
+                if (first_gap > 0.25) {
+                    continue;
+                }
+                for (const auto &c : observations[2]) {
+                    const double spread = std::max({first_gap, point_distance(a.center_xy_m, c.center_xy_m),
+                                                   point_distance(b.center_xy_m, c.center_xy_m)});
+                    if (spread > 0.25) {
+                        continue;
+                    }
+                    const PointXY point{(a.center_xy_m[0] + b.center_xy_m[0] + c.center_xy_m[0]) / 3,
+                                        (a.center_xy_m[1] + b.center_xy_m[1] + c.center_xy_m[1]) / 3};
+                    const bool shadow = static_cast<int>(a.shadow_supported) + b.shadow_supported + c.shadow_supported >= 2;
+                    const double score = point_distance(point, *aim) + spread + (shadow ? 0 : 0.25);
+                    if (score < best_score) {
+                        fix = PreciseObjectFix{point, spread, shadow};
+                        best_score = score;
+                    }
+                }
+            }
+        }
+        if (!fix) {
+            status = "Precision scan did not confirm a repeatable echo position.";
+            return;
+        }
+        estimated_pool = true;
+        install_snapshot(std::move(broad), false, true);
+        playing = false;
+        precise_fix = fix;
+        std::ostringstream message;
+        message << std::fixed << std::setprecision(2) << "Precision scan: apparent echo at "
+                << std::hypot(fix->point[0], fix->point[1]) << " m, repeat spread " << 100 * fix->spread_m << " cm";
+        status = message.str();
+    } catch (const std::exception &failure) {
+        error = true;
+        status = std::string("Precision scan failed: ") + failure.what();
     }
 }
 
@@ -769,22 +1340,48 @@ void Model::set_estimated_pool(bool enabled) {
 }
 
 void Model::set_filter_strength(FilterStrength strength) {
-    if (strength != filter_strength) {
+    set_inference_options(strength, object_evidence, short_rescan);
+}
+
+void Model::set_object_evidence(ObjectEvidence evidence) {
+    set_inference_options(filter_strength, evidence, short_rescan);
+}
+
+void Model::set_short_rescan(bool enabled) {
+    set_inference_options(filter_strength, object_evidence, enabled);
+}
+
+void Model::set_inference_options(FilterStrength strength, ObjectEvidence evidence, bool use_rescan) {
+    if (strength != filter_strength || evidence != object_evidence || use_rescan != short_rescan) {
         invalidate_route_work();
-        estimate = fit_pool(scan, config, strength);
-        estimate_rejected = false;
-        used_object_prior = false;
-        object_tracks.clear();
-        position_anchor.reset();
-        if (const auto center = pool_coordinates(estimate).center_xy_m) {
-            position_anchor = PositionAnchor{*center, config.pose.position_m, config.pose.yaw_deg};
+        const bool refit_walls = strength != filter_strength;
+        if (refit_walls) {
+            estimate = fit_pool(scan, config, strength, evidence, {}, sweep ? &sweep->poses : nullptr,
+                                scan_heading_step);
+            estimate_rejected = false;
+            used_object_prior = false;
+            position_anchor.reset();
+            if (const auto center = pool_coordinates(estimate).center_xy_m) {
+                position_anchor = PositionAnchor{*center, config.pose.position_m, config.pose.yaw_deg,
+                                                 route_command_position};
+            }
+            scene_position_error_sum_m = 0;
+            scene_position_worst_m = 0;
+            scene_position_count = 0;
+        } else {
+            auto options = inference_options(config, strength, evidence);
+            options.heading_poses = sweep ? &sweep->poses : nullptr;
+            estimate.objects = estimate.held_walls ? std::vector<EstimatedObject>{}
+                : infer_sector_objects(scan, estimate, options);
         }
+        sector = use_rescan ? scan_object_sectors(config, strength, evidence, estimate, scan_worker_count())
+                            : SectorRescan{};
+        object_tracks.clear();
         filter_strength = strength;
+        object_evidence = evidence;
+        short_rescan = use_rescan;
         scene_object_errors = {};
-        scene_position_error_sum_m = 0;
-        scene_position_worst_m = 0;
-        scene_position_count = 0;
-        refresh_accuracy(true);
+        refresh_accuracy(refit_walls);
         ++estimate_revision;
     }
 }
@@ -820,38 +1417,123 @@ sonar::Vec3 Model::route_waypoint(unsigned index) const {
             half_y + 0.65 * (half_y - margin) * y, config.pose.position_m.z};
 }
 
+std::optional<sonar::Vec3> Model::estimated_route_position() const {
+    const auto local_center = predicted_pool_center(config, route_command_position);
+    if (!local_center) {
+        return std::nullopt;
+    }
+    const auto center = rotate_xy(*local_center, config.pose.yaw_deg);
+    return sonar::Vec3{config.pool.length_m / 2 - center[0], config.pool.width_m / 2 - center[1],
+                       config.pose.position_m.z};
+}
+
+std::optional<sonar::Vec3> Model::try_route_motion(sonar::Config &next, sonar::Vec3 command) const {
+    const auto boxes = sonar::obstacle_boxes(next);
+    const auto start = config.pose.position_m;
+    const double bias_angle = route_motion_bias ? 2.0 : 0.0;
+    const double bias_scale = route_motion_bias ? 1.03 : 1.0;
+    // Use the simulator's collision check as an interlock. Retry bounded motions
+    // to either side, always accumulating the command actually issued.
+    for (const double scale : {1.0, 0.5}) {
+        for (const double turn : {0.0, 35.0, -35.0, 70.0, -70.0, 105.0, -105.0}) {
+            const auto steer = rotate_xy({scale * command.x, scale * command.y}, turn);
+            const auto motion = rotate_xy(steer, bias_angle);
+            next.pose.position_m = start + sonar::Vec3{bias_scale * motion[0], bias_scale * motion[1], 0};
+            if (sonar::obstacle_blocks_segment(boxes, start, next.pose.position_m)) {
+                continue;
+            }
+            try {
+                sonar::validate(next);
+                return sonar::Vec3{steer[0], steer[1], 0};
+            } catch (const std::invalid_argument &) {
+                // Try another steering direction or a shorter motion.
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+void Model::set_route_control(RouteControl control) {
+    if (control != route_control) {
+        const bool resume = route_playing || route_calibrating;
+        set_route_playing(false);
+        route_control = control;
+        route_command_position = {};
+        navigation_trail.clear();
+        route_worst_error_m = 0;
+        position_anchor.reset();
+        if (const auto center = pool_coordinates(estimate).center_xy_m; center && !estimate_rejected) {
+            position_anchor = PositionAnchor{*center, config.pose.position_m, config.pose.yaw_deg, {}};
+        }
+        set_route_playing(resume);
+    }
+}
+
 void Model::set_route_pattern(RoutePattern pattern) {
     if (pattern != route_pattern) {
-        const bool resume = route_playing;
+        const bool resume = route_playing || route_calibrating;
         set_route_playing(false);
         route_pattern = pattern;
+        navigation_trail.clear();
+        route_worst_error_m = 0;
         set_route_playing(resume);
     }
 }
 
 void Model::set_route_playing(bool enabled) {
-    if (!enabled || !route_playing) {
+    if (!enabled) {
         invalidate_route_work();
+        route_playing = false;
+        route_calibrating = false;
+        calibration_remaining_s = 0;
+        return;
     }
-    if (enabled && !route_playing) {
-        if (estimate_rejected) {
-            position_anchor.reset(); // Restart intentionally allows reacquisition.
-        }
-        double nearest = std::numeric_limits<double>::infinity();
-        for (unsigned index = 0; index < route_steps; ++index) {
-            const auto delta = route_waypoint(index) - config.pose.position_m;
-            const double distance = sonar::dot(delta, delta);
-            if (distance < nearest) {
-                route_index = index;
-                nearest = distance;
-            }
-        }
-        route_elapsed_s = 0;
-        route_obstacle_time_s = config.obstacle_time_s;
-        position_dragging = false;
-        move_sonar_mode = false;
+    if (route_playing || route_calibrating) {
+        return;
     }
-    route_playing = enabled;
+    invalidate_route_work();
+    if (sweep_coverage) {
+        start_calibration(calibration_step);
+        return;
+    }
+    begin_route();
+}
+
+void Model::start_calibration(unsigned step) {
+    active_calibration_step = step;
+    calibration_remaining_s = (400 / step) * ping360_heading_interval(config.settings);
+    calibration_start_heading = ping.angle_grad;
+    scan_phase_grad = calibration_start_heading;
+    route_calibrating = true;
+    set_scan_playing(true);
+    status = "Calibrating: holding position for a full Ping360 sweep.";
+}
+
+void Model::begin_route() {
+    const auto start = route_control == RouteControl::Estimated
+        ? estimated_route_position() : std::optional{config.pose.position_m};
+    if (!start) {
+        status = "Estimated route needs an initial two-axis sonar fix.";
+        return;
+    }
+    if (route_control == RouteControl::Scripted && estimate_rejected) {
+        position_anchor.reset(); // Restart intentionally allows reacquisition.
+    }
+    double nearest = std::numeric_limits<double>::infinity();
+    for (unsigned index = 0; index < route_steps; ++index) {
+        const auto delta = route_waypoint(index) - *start;
+        const double distance = sonar::dot(delta, delta);
+        if (distance < nearest) {
+            route_index = index;
+            nearest = distance;
+        }
+    }
+    route_entering = route_control == RouteControl::Estimated && nearest > 0.10 * 0.10;
+    route_elapsed_s = 0;
+    route_obstacle_time_s = config.obstacle_time_s;
+    position_dragging = false;
+    move_sonar_mode = false;
+    route_playing = true;
 }
 
 bool Model::route_scan_pending() const {
@@ -859,23 +1541,97 @@ bool Model::route_scan_pending() const {
 }
 
 void Model::advance_route(double seconds) {
+    if (route_calibrating) {
+        calibration_remaining_s = std::max(0.0, calibration_remaining_s - seconds);
+        if (calibration_remaining_s > 0) {
+            return;
+        }
+        route_calibrating = false;
+        try {
+            auto calibration = build_scan_snapshot(config, calibration_start_heading, filter_strength,
+                                                   {}, 0, object_evidence, short_rescan, 0, true,
+                                                   active_calibration_step);
+            const auto center = pool_coordinates(calibration.estimate).center_xy_m;
+            const auto prior = predicted_pool_center(config, route_control == RouteControl::Estimated
+                ? std::optional{route_command_position} : std::nullopt);
+            if (active_calibration_step > 1 && (!center || (prior &&
+                point_distance(*center, *prior) > position_tolerance(calibration.estimate)))) {
+                start_calibration(1);
+                status = "Coarse calibration was uncertain. Retrying with 400 pings.";
+                return;
+            }
+            position_anchor.reset();
+            route_command_position = {};
+            install_snapshot(std::move(calibration), true);
+            if (center) {
+                begin_route();
+            } else {
+                status = "Calibration finished without a two-axis fix. Route remains paused.";
+            }
+        } catch (const std::exception &failure) {
+            error = true;
+            status = std::string("Calibration failed: ") + failure.what();
+        }
+        return;
+    }
     if (route_playing) {
+        const bool estimated = route_control == RouteControl::Estimated;
         const double elapsed =
             route_elapsed_s + std::min(seconds, route_steps * route_step_seconds);
-        const auto steps = static_cast<unsigned>(elapsed / route_step_seconds);
-        route_elapsed_s = std::fmod(elapsed, route_step_seconds);
+        const auto steps = estimated
+            ? static_cast<unsigned>(elapsed >= route_step_seconds && !route_scan_pending())
+            : static_cast<unsigned>(elapsed / route_step_seconds);
+        route_elapsed_s = estimated ? std::clamp(elapsed - steps * route_step_seconds, 0.0,
+                                                 route_step_seconds)
+                                     : std::fmod(elapsed, route_step_seconds);
         if (steps > 0) {
             auto next = config;
             if (next.moving_obstacle_count > 0) {
                 route_obstacle_time_s = std::min(86400.0, route_obstacle_time_s + steps * route_step_seconds);
                 next.obstacle_time_s = route_obstacle_time_s;
             }
-            next.pose.position_m = route_waypoint(route_index + steps - 1);
-            route_index = (route_index + steps) % route_steps;
+            const auto target = route_waypoint(route_index + steps - 1);
+            next.pose.position_m = target;
+            std::optional<NavigationStep> navigation;
+            if (estimated) {
+                const auto position = estimated_route_position();
+                if (!position) {
+                    set_route_playing(false);
+                    status = "Estimated route paused: no fix available for steering.";
+                    return;
+                }
+                auto command = target - *position;
+                const double max_step = std::max(0.20, 1.5 * std::max(
+                    sonar::length(route_waypoint(route_index + 1) - target),
+                    sonar::length(target - route_waypoint(route_index + route_steps - 1))));
+                const double distance = sonar::length(command);
+                if (distance > max_step) {
+                    command = command * (max_step / distance);
+                }
+                const auto issued = try_route_motion(next, command);
+                if (!issued) {
+                    set_route_playing(false);
+                    status = "Estimated route paused: no clear local move.";
+                    return;
+                }
+                if (route_entering && sonar::length(*issued - command) > 1e-9) {
+                    // The first waypoint can lie behind or inside a box. Keep
+                    // moving along the plan once a local avoidance move is needed.
+                    route_entering = false;
+                }
+                navigation = NavigationStep{route_command_position + *issued, target, route_motion_bias,
+                                            route_entering};
+            }
+            if (!navigation || !navigation->approach) {
+                route_index = (route_index + steps) % route_steps;
+            }
             // Skip blocked waypoints and replace queued work with the latest valid pose.
             try {
-                sonar::validate(next);
-                pending_route = RouteRequest{next, ping.angle_grad, filter_strength, route_generation};
+                if (!navigation) {
+                    sonar::validate(next);
+                }
+                pending_route = RouteRequest{next, ping.angle_grad, filter_strength, object_evidence,
+                                             route_generation, navigation, short_rescan, sweep_coverage};
             } catch (const std::invalid_argument &) {
                 pending_route.reset();
             }
@@ -886,7 +1642,7 @@ void Model::advance_route(double seconds) {
         try {
             auto completed = route_future.get();
             if (route_playing && route_job_generation == route_generation) {
-                install_snapshot(std::move(completed), true);
+                install_snapshot(std::move(completed), true, false, route_job_navigation);
             }
         } catch (const std::exception &failure) {
             if (route_playing && route_job_generation == route_generation) {
@@ -900,11 +1656,14 @@ void Model::advance_route(double seconds) {
         const auto request = std::move(*pending_route);
         pending_route.reset();
         route_job_generation = request.generation;
+        route_job_navigation = request.navigation;
         try {
             // Copied inputs only: no Model pointer, references or graphics in the worker.
-            auto prior = wall_prior(request.config);
+            auto prior = wall_prior(request.config, request.navigation
+                ? std::optional{request.navigation->command_position} : std::nullopt);
             route_future = std::async(std::launch::async, [request, prior = std::move(prior)] {
-                return build_scan_snapshot(request.config, request.angle_grad, request.strength, prior);
+                return build_scan_snapshot(request.config, request.angle_grad, request.strength, prior,
+                                           0, request.evidence, request.short_rescan, request.sweep_coverage);
             });
         } catch (const std::exception &failure) {
             set_route_playing(false);
@@ -915,6 +1674,9 @@ void Model::advance_route(double seconds) {
 }
 
 double Model::image_energy(unsigned heading, std::size_t bin) const {
+    if (bin >= scan[heading].size()) {
+        return 0;
+    }
     const auto &sample = scan[heading][bin];
     if (!estimated_pool || estimate.status == PoolInferenceStatus::Insufficient) {
         return channel_energy(sample);
@@ -1097,9 +1859,37 @@ bool Model::select_image(double local_x, double local_y) {
     if (!std::isfinite(radius) || radius > 1) {
         return false;
     }
+    if (sweep && estimated_pool && estimate.status != PoolInferenceStatus::Insufficient) {
+        const double range_max = config.settings.max_range_m;
+        const double x = local_x * range_max, y = local_y * range_max;
+        std::optional<unsigned> selected_heading;
+        double best_deviation = 0.9;
+        for (unsigned heading = 0; heading < scan.size(); ++heading) {
+            const auto &pose = sweep->poses[heading];
+            const double dx = x - pose.origin[0], dy = y - pose.origin[1];
+            const double r = std::hypot(dx, dy);
+            const double bearing = std::atan2(dy, dx) * (180 / 3.14159265358979323846);
+            const double deviation = std::abs(std::remainder(bearing - heading * 0.9 - pose.yaw_deg, 360.0));
+            const auto bin = static_cast<std::size_t>(r / range_max * config.settings.range_samples);
+            if (deviation < best_deviation && estimate.retains(heading, bin)) {
+                best_deviation = deviation;
+                selected_heading = heading;
+            }
+        }
+        if (!selected_heading) {
+            status = "No retained return at this point in the corrected sweep.";
+            return false;
+        }
+        set_angle(*selected_heading);
+        return true;
+    }
     const double degrees = std::atan2(local_y, local_x) * 180 / 3.14159265358979323846;
     const auto angle =
         static_cast<unsigned>(std::lround((degrees < 0 ? degrees + 360 : degrees) / 0.9)) % 400;
+    if (scan[angle].empty()) {
+        status = "This heading is outside the captured scan window.";
+        return false;
+    }
     if (estimated_pool) {
         const auto bin =
             std::min(scan[angle].size() - 1,
@@ -1165,7 +1955,7 @@ void Model::tick(double seconds) {
                 return;
             }
             const double angle =
-                std::fmod(starting_angle + (scan_playing ? scan_speed_grad_s * at : 0), 400.0);
+                std::fmod(starting_angle + (scan_playing ? head_rate_grad_s() * at : 0), 400.0);
             const auto heading = static_cast<unsigned>(std::floor(angle + 1e-9)) % 400;
             emitted_fronts.push_back(
                 {make_wavefront(config, heading, 8, 64), heading, scan_revision, age});

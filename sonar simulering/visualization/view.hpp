@@ -8,6 +8,8 @@
 
 namespace viewer {
 
+enum class SonarImageMode { Display, RawSweep, CorrectedSweep };
+
 struct SonarTexture {
     Texture2D texture{};
     Shader shader{};
@@ -15,6 +17,7 @@ struct SonarTexture {
     unsigned revision{};
     unsigned estimate_revision{};
     Channel channel{Channel::Combined};
+    SonarImageMode mode{SonarImageMode::Display};
     bool estimated_pool{};
     double gain_db{};
     double dynamic_range_db{};
@@ -27,9 +30,10 @@ struct CameraInput {
     Vector2 previous{};
 };
 void update_camera_input(Model &model, const Layout &layout, CameraInput &input, Vector2 mouse);
-void update_sonar_texture(const Model &model, SonarTexture &image);
+void update_sonar_texture(const Model &model, SonarTexture &image,
+                          SonarImageMode mode = SonarImageMode::Display);
 void render_world(const Model &model, RenderTexture2D world, Font font);
-void draw_interface(Model &model, RenderTexture2D world, const SonarTexture &sonar_image, Vector2 mouse,
-                    Font font, const Layout &layout);
+void draw_interface(Model &model, RenderTexture2D world, const SonarTexture &sonar_image,
+                    const SonarTexture *raw_comparison, Vector2 mouse, Font font, const Layout &layout);
 
 } // namespace viewer

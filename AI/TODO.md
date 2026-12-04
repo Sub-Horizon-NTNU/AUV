@@ -10,6 +10,10 @@ Record work here when it is deferred to another PC or session. Add the next conc
 - [x] Track repeated object candidates in pool-centred coordinates and add a viewer threshold. On a failed wall fit, try a mask from corroborated interior tracks and keep the result only if it agrees with simulated motion.
 - [x] Keep tracks through likely occlusions and show planar object error against simulated box centres in Coords and live tests.
 - [ ] Quantify object detection and in-pool multipath ghosts. Match candidates against known box surfaces and measure missed and spurious detections across seeds, poses and routes.
+- [x] Prototype acoustic-shadow candidates from mixed profiles and compare them with echo candidates using an empty-pool control and stationary box scenes.
+- [ ] Benchmark Echo, Shadow and Echo + shadow across the same moving routes and receiver settings. Score box coverage, false tracks and errors against box truth. Check whether the shadow contrast is measurable in recorded Ping360 returns.
+- [x] Prototype short-pulse object sectors alongside broad wall-localisation sweeps, scaling signal energy with pulse length at equal transmit power.
+- [ ] Compare short-pulse sectors against same-pulse sector rescans to isolate the pulse effect from angular selection. Repeat with recorded Ping360 profiles and account for sonar movement between pings.
 - [ ] Calibrate the optional receiver effects with repeated Ping360 observations of the same box and empty water. Score object clustering and track persistence separately from wall position. See the [receiver-effects trial](../sonar%20simulering/docs/benchmarks/README.md#receiver-effects-trial).
 - [ ] Compare stationary snapshots with scans acquired over time, using a timestamp and target/sonar pose per heading. The current simulator moves boxes between snapshots.
 - [ ] Add simple swimmer geometry and a controlled trajectory. Test a localized bubble cloud separately, then validate using measured Ping360 data.

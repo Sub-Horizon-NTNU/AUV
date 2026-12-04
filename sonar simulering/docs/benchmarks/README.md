@@ -165,6 +165,71 @@ accurate box localisation was uncommon. The difference in box rates cannot
 isolate the effect of current because starting phase and track history also
 differed. Both runs used synthetic sonar data.
 
+## Short-pulse object sector trial
+
+A headless replay used 60 requested figure-eight waypoints with eight static
+boxes in the example pool. It started at XY (9.137, 9.208) m, used Balanced,
+Echo + shadow, a 75% track threshold, shaped receiver profiles, and the default
+speckle and noise preset at seed 42. All variants recorded 55 scans and 40
+two-axis sonar fixes. The sector control kept the 120 µs pulse and used the
+same sector selection and object matching as the 60 µs rescan.
+
+| Object acquisition | Box observations within 1 m | Mean matched error | Unmatched tracks per scan |
+| --- | ---: | ---: | ---: |
+| Broad scan, 120 µs | 132/440 (30.0%) | 1.01 m | 3.62 |
+| Focused sectors, 120 µs | 117/440 (26.6%) | 0.82 m | 3.60 |
+| Focused sectors, 60 µs | 69/440 (15.7%) | 1.10 m | 2.44 |
+
+The short-pulse arm removed more unmatched tracks but also lost boxes. The
+same-pulse sector control reduced the mean error among matched boxes with a
+smaller loss in coverage. This compares one synthetic replay, without motion
+between the two sweeps at a pose.
+
+## Timed moving-sweep coverage
+
+The by-angle model captured contiguous angular windows at a 50 m receive
+range, with nominal 33 s/revolution timing. It simulated 0.20 m/s translation
+and 0.5°/s yaw and aligned each ping to the sweep-end frame using exact pose
+offsets. The comparison used three poses and four sweep-end angles per scene,
+with Balanced, receiver shaping and the speckle/noise preset. Each row has 12
+independent fits. Eight-box scenes used static boxes. CPU timings include
+tracing and fitting on four workers, independent of the simulated scan time.
+
+| Scene | Coverage | Two axes / one axis / none | Worst two-axis error | Median CPU time |
+| --- | ---: | ---: | ---: | ---: |
+| Empty pool | 25% | 0 / 1 / 11 | — | 31 ms |
+| Empty pool | 50% | 1 / 11 / 0 | 17.61 m | 75 ms |
+| Empty pool | 75% | 12 / 0 / 0 | 1.54 cm | 137 ms |
+| Empty pool | 100% | 12 / 0 / 0 | 1.18 cm | 175 ms |
+| Eight boxes | 25% | 0 / 1 / 11 | — | 31 ms |
+| Eight boxes | 50% | 0 / 7 / 5 | — | 71 ms |
+| Eight boxes | 75% | 5 / 7 / 0 | 12.11 cm | 114 ms |
+| Eight boxes | 100% | 9 / 3 / 0 | 7.22 m | 141 ms |
+
+Without motion compensation, the same 100% eight-box sweeps produced only
+two fixes, with a worst error of 15.51 m. The tests fitted windows independently
+and did not use the route's position-continuity guard. Partial sweeps can support
+an axis correction. The two large outliers show why route recovery needs a
+position prior even with correct pose offsets.
+
+## Calibration with wider heading steps
+
+The stationary calibration fit used Balanced at three poses and four starting
+headings in the example pool, with shaped receiver returns and the speckle/noise
+preset at seed 42. All variants covered the full azimuth. Only the spacing
+between recorded pings differed. These are results before the full-resolution
+retry used by the viewer.
+
+| Pings per turn | Heading step | Empty pool fixes | Eight static boxes fixes | Worst returned error with boxes |
+| --- | ---: | ---: | ---: | ---: |
+| 400 | 0.9° | 12/12 | 8/12 | 3.2 cm |
+| 200 | 1.8° | 12/12 | 8/12 | 8.9 cm |
+| 100 | 3.6° | 11/12 | 2/12 | 7.0 cm |
+
+The 200-ping sweep retained the same fix availability in these cases. The
+100-ping sweep lost six two-axis fixes with obstacles. The worst error column
+uses only returned two-axis estimates.
+
 ## Reproduce
 
 Run from `sonar simulering` with CMake and a C++17 compiler. The benchmark runs

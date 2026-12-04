@@ -30,6 +30,130 @@ void finish_route_job(viewer::Model &model) {
     check(!model.route_scan_pending(), "asynchronous route scan must finish within the bounded test poll");
 }
 
+void estimated_route_steers_from_the_fix() {
+    viewer::Model model({});
+    check(model.estimate.walls.size() == 4, "estimated route fixture has a complete pool fit");
+    for (auto &wall : model.estimate.walls) {
+        wall.offset_m -= 0.12 * wall.normal_x;
+    }
+    const auto actual_start = model.config.pose.position_m;
+    model.set_route_pattern(viewer::RoutePattern::FigureEight);
+    model.set_route_control(viewer::RouteControl::Estimated);
+    model.set_route_playing(true);
+    model.tick(viewer::Model::route_step_seconds);
+    finish_route_job(model);
+    check(model.navigation_trail.size() == 1, "estimated route installs a logged navigation step");
+    const auto &first = model.navigation_trail.back();
+    near(first.target, actual_start, "the closest figure-eight waypoint is at the centre");
+    check(first.actual.x < actual_start.x - 0.07 && first.fresh_fix && first.approach &&
+              model.route_worst_error_m == 0,
+          "a biased fix changes the commanded path and the initial approach is excluded from route error");
+
+    auto changed = model.config;
+    changed.obstacle_count = 1;
+    changed.settings.water_backscatter_per_m = 1e-8;
+    changed.settings.water_current_x_m_s = 0.03;
+    changed.settings.receiver_noise_mean = 1e-14;
+    check(model.apply(changed, 0) && model.route_playing,
+          "applying boxes, current and receiver effects resumes an estimated route");
+    const auto revision = model.scan_revision;
+    model.tick(viewer::Model::route_step_seconds);
+    finish_route_job(model);
+    check(model.route_playing && model.scan_revision > revision,
+          "the resumed estimated route completes a scan with the changed scene");
+
+    model.set_object_evidence(viewer::ObjectEvidence::Combined);
+    model.estimate.walls.clear();
+    model.estimate.status = viewer::PoolInferenceStatus::Insufficient;
+    const auto before_switch = model.scan_revision;
+    model.set_object_evidence(viewer::ObjectEvidence::Shadow);
+    check(model.estimate.walls.empty() && model.route_playing,
+          "switching object evidence retains wall state even when the latest fix is missing");
+    model.tick(viewer::Model::route_step_seconds);
+    finish_route_job(model);
+    check(model.route_playing && model.scan_revision > before_switch,
+          "switching from combined evidence to shadow continues steering from the last fix");
+
+    viewer::Model missing({});
+    missing.estimate.walls.clear();
+    missing.set_route_control(viewer::RouteControl::Estimated);
+    missing.set_route_playing(true);
+    check(!missing.route_playing, "estimated route waits for an initial two-axis fix");
+}
+
+void timed_route_calibrates_before_moving() {
+    viewer::Model model({});
+    model.set_route_control(viewer::RouteControl::Estimated);
+    model.set_sweep_coverage(25);
+    check(model.sweep && model.sweep->headings == 100 && model.scan[399].size() > 0 &&
+              model.scan[1].empty() && model.sweep->poses[399].time_s < 0,
+          "a partial sweep uses 100 consecutive timestamps and wraps through heading zero");
+    const double interval = viewer::ping360_heading_interval(model.config.settings);
+    check(std::abs(model.sweep->poses[399].time_s + interval) < 1e-12 &&
+              std::abs(model.head_rate_grad_s() * interval - 1) < 1e-12,
+          "the head animation and acquisition use the same ping interval");
+    const auto origin = model.config.pose.position_m;
+    model.calibration_step = 2;
+    model.set_route_playing(true);
+    check(model.route_calibrating && !model.route_playing &&
+              std::abs(model.calibration_remaining_s - 200 * interval) < 1e-12,
+          "timed mode schedules 200 pings over a complete revolution before motion");
+    model.tick(200 * interval - 0.1);
+    near(model.config.pose.position_m, origin, "vehicle stays stationary during calibration");
+    check(model.route_calibrating && !model.route_scan_pending(), "partial calibration cannot move the route");
+    model.tick(0.2);
+    check(model.route_playing && !model.route_calibrating && !model.sweep && model.scan_heading_step == 2 &&
+              model.estimate.walls.size() == 4,
+          "a sparse stationary revolution seeds navigation even when 25 percent coverage is selected");
+    near(model.config.pose.position_m, origin, "finishing calibration does not jump the vehicle");
+    model.tick(viewer::Model::route_step_seconds);
+    finish_route_job(model);
+    check(model.sweep && model.sweep->headings > 0 && model.sweep->headings <= 100,
+          "the route returns to the selected partial coverage after calibration");
+}
+
+void saved_setups_restore_scene_and_viewer_options() {
+    viewer::Model model({});
+    auto config = model.config;
+    config.obstacle_count = 1;
+    config.settings.water_current_y_m_s = 0.05;
+    config.settings.receiver_pulse_shaping = 1;
+    config.settings.transmit_duration_us = 120;
+    check(model.apply(config, 17), "saved setup fixture applies successfully");
+    model.set_estimated_pool(true);
+    model.set_object_threshold(0.90);
+    model.set_object_evidence(viewer::ObjectEvidence::Combined);
+    model.set_short_rescan(true);
+    model.set_route_pattern(viewer::RoutePattern::FigureEight);
+    model.set_route_control(viewer::RouteControl::Estimated);
+    model.route_motion_bias = true;
+    model.simulation_speed = 16;
+    model.calibration_step = 4;
+    model.gain_db = 10;
+    const auto directory = std::filesystem::temp_directory_path() /
+        ("sonar-saved-setups-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    check(model.save_setup(directory) && model.save_setup(directory) && model.saved_setups.size() == 2,
+          "saving two setups preserves independent local files");
+    viewer::Model restored({});
+    restored.refresh_saved_setups(directory);
+    check(restored.saved_setups.size() == 2 && restored.load_setup(restored.saved_setups.front()),
+          "a new model can list and load the saved setup");
+    check(restored.config.obstacle_count == 1 && restored.config.settings.water_current_y_m_s == 0.05 &&
+              restored.config.settings.receiver_pulse_shaping == 1 &&
+              restored.config.settings.transmit_duration_us == 120 && restored.ping.angle_grad == 17 &&
+              restored.estimated_pool && restored.object_threshold == 0.90 && restored.short_rescan &&
+              restored.object_evidence == viewer::ObjectEvidence::Combined &&
+              restored.route_control == viewer::RouteControl::Estimated &&
+              restored.route_pattern == viewer::RoutePattern::FigureEight && restored.route_motion_bias &&
+              restored.gain_db == 10 && restored.simulation_speed == 16 && restored.calibration_step == 4 &&
+              !restored.route_playing,
+          "saved setup restores physics and viewer settings without starting route motion");
+    for (const auto &path : restored.saved_setups) {
+        std::filesystem::remove(path);
+    }
+    std::filesystem::remove(directory);
+}
+
 void object_accuracy_and_parallel_scan() {
     viewer::Model model({});
     auto config = model.config;
@@ -118,6 +242,48 @@ void receiver_seed_preserves_supported_walls() {
     config.pose.position_m.x = 36;
     check(model.apply(config, 0) && !model.estimate.held_walls,
           "a changed pose never uses stationary walls from an earlier receiver seed");
+
+    config.pose.position_m.x = 25;
+    config.obstacle_count = 1;
+    settings.transmit_duration_us = 120;
+    settings.receiver_pulse_shaping = 1;
+    check(model.apply(config, 0), "short rescan fixture has a valid broad scan");
+    model.set_object_evidence(viewer::ObjectEvidence::Combined);
+    const auto broad_mask = model.estimate.retained_bins;
+    const auto revision = model.scan_revision;
+    model.set_short_rescan(true);
+    check(model.sector.headings > 2 && model.sector.headings <= 120 && model.sector.pulse_us == 60 &&
+              model.estimate.retained_bins == broad_mask && model.scan_revision == revision,
+          "an object rescan uses only selected headings and preserves the broad wall scan");
+    const auto heading = static_cast<unsigned>(std::find_if(model.sector.profiles.begin(),
+        model.sector.profiles.end(), [](const auto &p) { return !p.empty(); }) - model.sector.profiles.begin());
+    config.settings.transmit_duration_us = 60;
+    const auto raw = sonar::simulate_ping(config, heading).profile;
+    for (std::size_t bin = 0; bin < raw.size(); ++bin) {
+        const auto &scaled = model.sector.profiles[heading][bin];
+        check(scaled.combined_intensity() == raw[bin].direct_intensity * 0.5 +
+                                             raw[bin].multipath_intensity * 0.5 +
+                                             raw[bin].volume_intensity * 0.5 + raw[bin].receiver_noise,
+              "shorter pulse scales received signal energy while preserving receiver noise");
+    }
+    model.set_short_rescan(false);
+    check(model.sector.headings == 0 && model.estimate.retained_bins == broad_mask,
+          "disabling rescan restores broad object evidence and removes sector data");
+
+    config.pose.position_m.x = 22;
+    settings.transmit_duration_us = 20;
+    settings.receiver_seed = 42;
+    check(model.apply(config, 0), "precision-scan fixture applies");
+    model.set_route_playing(true);
+    model.localize_nearest_object();
+    check(!model.route_playing && model.precise_fix && model.precise_fix->spread_m < 0.25,
+          "a precise scan holds the vehicle and confirms a repeatable echo");
+    const auto box = sonar::obstacle_boxes(config).front();
+    const auto p = model.precise_fix->point;
+    const double x = p[0] + config.pose.position_m.x, y = p[1] + config.pose.position_m.y;
+    check(std::hypot(x - std::clamp(x, box.min_m.x, box.max_m.x),
+                     y - std::clamp(y, box.min_m.y, box.max_m.y)) < 0.3,
+          "the repeatable precision return is close to the simulated box footprint");
 }
 
 } // namespace
@@ -133,6 +299,9 @@ int main() {
                   errors.percentile(95) == 3.0,
               "percentiles use nearest rank over measured errors");
         object_accuracy_and_parallel_scan();
+        estimated_route_steers_from_the_fix();
+        timed_route_calibrates_before_moving();
+        saved_setups_restore_scene_and_viewer_options();
         receiver_seed_preserves_supported_walls();
         viewer::Model model({});
         const auto original_pose = model.config.pose;

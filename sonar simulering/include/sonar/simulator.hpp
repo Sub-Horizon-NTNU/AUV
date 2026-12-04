@@ -100,6 +100,7 @@ struct Settings {
     double speckle_strength{}; // Blend between unit gain and correlated intensity fluctuations.
     double receiver_noise_mean{}; // Additive mean in relative energy per bin.
     unsigned receiver_seed{42};
+    unsigned receiver_pulse_shaping{}; // 0: ideal bins, 1: experimental causal envelope response.
     ReturnModel return_model{ReturnModel::Reciprocal};
     // Effective geometric capture aperture, NOT a measured Ping360 transducer radius.
     double receiver_radius_m{0.05};

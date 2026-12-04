@@ -654,6 +654,28 @@ void apply_receiver_effects(const Config &config, Ping &ping) {
     }
 }
 
+void shape_receiver_profile(const Settings &settings, std::vector<RangeBin> &profile) {
+    if (!settings.receiver_pulse_shaping) {
+        return;
+    }
+    // A normalized causal envelope with a 60 microsecond decay time. The same
+    // response on each channel is equivalent to filtering the mixed intensity.
+    constexpr double response_time_s = 60e-6;
+    const double sample_time_s = 2 * settings.max_range_m /
+                                 (settings.sound_speed_m_s * settings.range_samples);
+    const double decay = std::exp(-sample_time_s / response_time_s);
+    const double input_gain = -std::expm1(-sample_time_s / response_time_s);
+    constexpr std::array channels{&RangeBin::direct_intensity, &RangeBin::multipath_intensity,
+                                  &RangeBin::volume_intensity, &RangeBin::receiver_noise};
+    RangeBin previous{};
+    for (auto &bin : profile) {
+        for (const auto channel : channels) {
+            bin.*channel = input_gain * (bin.*channel) + decay * (previous.*channel);
+        }
+        previous = bin;
+    }
+}
+
 } // namespace
 
 SurfaceResponse surface_response(const Settings &settings, double incidence_cosine) {
@@ -830,6 +852,7 @@ void validate(const Config &config) {
     require_range(config.settings.water_backscatter_per_m, 0, 1, "water_backscatter_per_m");
     require_range(config.settings.speckle_strength, 0, 1, "speckle_strength");
     require_range(config.settings.receiver_noise_mean, 0, 1, "receiver_noise_mean");
+    require_count(config.settings.receiver_pulse_shaping, 0, 1, "receiver_pulse_shaping");
     require_range(config.settings.water_current_x_m_s, -1, 1, "water_current_x_m_s");
     require_range(config.settings.water_current_y_m_s, -1, 1, "water_current_y_m_s");
     require_range(config.settings.water_time_s, 0, 3600, "water_time_s");
@@ -998,6 +1021,7 @@ Ping simulate_ping(const Config &config, unsigned angle_grad) {
     }
     scatter_volume(config, boxes, angle_grad, ping);
     apply_receiver_effects(config, ping);
+    shape_receiver_profile(settings, ping.profile);
     for (auto &echo : ping.echoes) {
         if (echo.return_kind == ReturnKind::Reciprocal) {
             echo.return_start_vertex = echo.outward_hits;

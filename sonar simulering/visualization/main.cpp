@@ -18,6 +18,7 @@ namespace {
 struct GraphicsResources {
     RenderTexture2D world{};
     viewer::SonarTexture sonar_image;
+    viewer::SonarTexture raw_comparison;
     Font font{};
     bool owns_font{};
 
@@ -26,11 +27,13 @@ struct GraphicsResources {
     GraphicsResources &operator=(const GraphicsResources &) = delete;
 
     ~GraphicsResources() {
-        if (sonar_image.texture.id != 0) {
-            UnloadTexture(sonar_image.texture);
-        }
-        if (sonar_image.shader.id != 0) {
-            UnloadShader(sonar_image.shader);
+        for (const auto *image : {&sonar_image, &raw_comparison}) {
+            if (image->texture.id != 0) {
+                UnloadTexture(image->texture);
+            }
+            if (image->shader.id != 0) {
+                UnloadShader(image->shader);
+            }
         }
         if (owns_font) {
             UnloadFont(font);
@@ -55,6 +58,9 @@ int main(int argc, char **argv) {
         bool scattering_controls = false;
         bool receiver_controls = false;
         bool object_filter_controls = false;
+        bool saved_controls = false;
+        bool restore_saved = false;
+        bool short_rescan = false;
         bool pool_controls = false;
         bool align_sonar = false;
         int window_width = 1280;
@@ -68,6 +74,12 @@ int main(int argc, char **argv) {
         bool estimated_qa = false;
         bool coordinates_qa = false;
         bool route_qa = false;
+        bool estimated_route = false;
+        unsigned sweep_coverage = 0;
+        unsigned simulation_speed = 0;
+        unsigned calibration_step = 0;
+        bool precise_object = false;
+        bool compare_motion = false;
         bool test_panel = false;
         bool test_percentiles = false;
         bool returns = false;
@@ -85,6 +97,32 @@ int main(int argc, char **argv) {
                     benchmark_frames < 1 || benchmark_frames > 10000) {
                     throw std::invalid_argument("benchmark frames must be 1..10000");
                 }
+            } else if (argument == "--sweep-coverage" && index + 1 < argc) {
+                const std::string value = argv[++index];
+                const auto parsed = std::from_chars(value.data(), value.data() + value.size(), sweep_coverage);
+                if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() ||
+                    sweep_coverage < 1 || sweep_coverage > 100) {
+                    throw std::invalid_argument("sweep coverage must be 1..100 percent");
+                }
+            } else if (argument == "--precise-object") {
+                precise_object = true;
+            } else if (argument == "--compare-motion") {
+                compare_motion = true;
+            } else if (argument == "--sim-speed" && index + 1 < argc) {
+                const std::string value = argv[++index];
+                const auto parsed = std::from_chars(value.data(), value.data() + value.size(), simulation_speed);
+                if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() ||
+                    simulation_speed == 0 || simulation_speed > 16 ||
+                    (simulation_speed & (simulation_speed - 1)) != 0) {
+                    throw std::invalid_argument("simulation speed must be 1, 2, 4, 8 or 16");
+                }
+            } else if (argument == "--calibration-step" && index + 1 < argc) {
+                const std::string value = argv[++index];
+                const auto parsed = std::from_chars(value.data(), value.data() + value.size(), calibration_step);
+                if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() ||
+                    (calibration_step != 1 && calibration_step != 2 && calibration_step != 4)) {
+                    throw std::invalid_argument("calibration step must be 1, 2 or 4");
+                }
             } else if (argument == "--estimated") {
                 estimated_qa = true;
             } else if (argument == "--coordinates") {
@@ -95,8 +133,16 @@ int main(int argc, char **argv) {
                 test_panel = test_percentiles = true;
             } else if (argument == "--object-filter") {
                 object_filter_controls = true;
+            } else if (argument == "--saved-setups") {
+                saved_controls = true;
+            } else if (argument == "--restore-saved") {
+                restore_saved = true;
+            } else if (argument == "--short-rescan") {
+                short_rescan = true;
             } else if (argument == "--route") {
                 route_qa = true;
+            } else if (argument == "--estimated-route") {
+                route_qa = estimated_route = true;
             } else if (argument == "--history") {
                 history_qa = true;
             } else if (argument == "--playback") {
@@ -152,6 +198,18 @@ int main(int argc, char **argv) {
             }
         }
         viewer::Model model(config_path);
+        if (restore_saved || (config_path.empty() && !smoke_test && !benchmark_frames)) {
+            model.refresh_saved_setups(viewer::setup_directory());
+            if (!model.saved_setups.empty()) {
+                model.load_setup(model.saved_setups.front());
+            }
+        }
+        if (simulation_speed) {
+            model.simulation_speed = simulation_speed;
+        }
+        if (calibration_step) {
+            model.calibration_step = calibration_step;
+        }
         if (align_sonar) {
             model.align_with_sonar();
         }
@@ -160,11 +218,16 @@ int main(int argc, char **argv) {
             model.projection = viewer::Projection::Top;
             model.sonar_aligned = false;
         }
-        model.wavefront_mode = wavefront_mode;
+        if (wavefront_mode) {
+            model.wavefront_mode = true;
+        }
         if (returns) {
             model.all_returns = true;
         }
-        if (object_filter_controls) {
+        if (saved_controls) {
+            model.settings_tab = viewer::SettingsTab::Saved;
+            model.refresh_saved_setups(viewer::setup_directory());
+        } else if (object_filter_controls) {
             model.settings_tab = viewer::SettingsTab::ObjectFilter;
         } else if (receiver_controls) {
             model.settings_tab = viewer::SettingsTab::Receiver;
@@ -172,27 +235,42 @@ int main(int argc, char **argv) {
             model.settings_tab = viewer::SettingsTab::Scattering;
         }
         model.settings_open = (pool_controls || scattering_controls || receiver_controls ||
-                               object_filter_controls) &&
+                               object_filter_controls || saved_controls) &&
                               !display_qa && !playback_qa;
         model.details_open = details && !model.settings_open && !display_qa && !playback_qa;
         model.help_open = guide;
         model.test_open = test_panel;
         model.test_percentiles = test_percentiles;
         model.display_open = display_qa;
-        model.set_estimated_pool(estimated_qa);
+        if (estimated_qa) {
+            model.set_estimated_pool(true);
+        }
+        if (short_rescan) {
+            model.set_short_rescan(true);
+        }
+        if (sweep_coverage) {
+            model.set_sweep_coverage(sweep_coverage);
+        }
+        if (precise_object) {
+            model.localize_nearest_object();
+        }
+        model.compare_motion = compare_motion;
         if (coordinates_qa) {
             model.transport_tab = viewer::TransportTab::Coords;
         } else if (playback_qa) {
             model.transport_tab = viewer::TransportTab::Settings;
         }
         const unsigned initial_scan_revision = model.scan_revision;
+        if (estimated_route) {
+            model.set_route_control(viewer::RouteControl::Estimated);
+        }
         if (route_qa) {
             model.set_route_playing(true);
             if (smoke_test) {
                 model.tick(0.5);
             }
         }
-        model.set_scan_playing(scan);
+        model.set_scan_playing(scan || model.route_calibrating);
         if (smoke_test && returns) {
             model.progress = 0.3;
             model.playing = false;
@@ -204,7 +282,9 @@ int main(int argc, char **argv) {
         if (benchmark_frames) {
             model.progress = 0.43;
             model.playing = false;
-            model.set_scan_playing(false);
+            if (!model.route_calibrating) {
+                model.set_scan_playing(false);
+            }
         }
         if (history_qa) {
             model.wavefront_mode = true;
@@ -253,6 +333,8 @@ int main(int argc, char **argv) {
                     model.display_open = false;
                 } else if (model.transport_tab != viewer::TransportTab::Play) {
                     model.transport_tab = viewer::TransportTab::Play;
+                } else if (model.compare_motion) {
+                    model.compare_motion = false;
                 } else if (model.move_sonar_mode) {
                     model.move_sonar_mode = false;
                 } else {
@@ -273,17 +355,23 @@ int main(int argc, char **argv) {
             }
             const Vector2 mouse = GetMousePosition();
             viewer::update_camera_input(model, layout, camera_input, mouse);
-            model.tick(GetFrameTime());
+            model.tick(static_cast<double>(GetFrameTime()) * model.simulation_speed);
+            const bool comparing = model.compare_motion && model.sweep.has_value();
             const auto render_begin = std::chrono::steady_clock::now();
-            if (model.projection == viewer::Projection::Perspective) {
+            if (!comparing && model.projection == viewer::Projection::Perspective) {
                 viewer::render_world(model, graphics.world, graphics.font);
             }
             render_cpu_ms += std::chrono::duration<double, std::milli>(
                                  std::chrono::steady_clock::now() - render_begin)
                                  .count();
-            viewer::update_sonar_texture(model, graphics.sonar_image);
+            viewer::update_sonar_texture(model, graphics.sonar_image,
+                comparing ? viewer::SonarImageMode::CorrectedSweep : viewer::SonarImageMode::Display);
+            if (comparing) {
+                viewer::update_sonar_texture(model, graphics.raw_comparison, viewer::SonarImageMode::RawSweep);
+            }
             BeginDrawing();
-            viewer::draw_interface(model, graphics.world, graphics.sonar_image, mouse,
+            viewer::draw_interface(model, graphics.world, graphics.sonar_image,
+                                   comparing ? &graphics.raw_comparison : nullptr, mouse,
                                    graphics.font, layout);
             submit_cpu_ms += std::chrono::duration<double, std::milli>(
                                  std::chrono::steady_clock::now() - render_begin)
