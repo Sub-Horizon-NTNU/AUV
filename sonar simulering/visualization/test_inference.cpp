@@ -370,6 +370,74 @@ void shadows_from_mixed_profiles() {
           "a consistent shadow front from a different bearing confirms the existing track");
 }
 
+void contours_and_shadow_without_wall_fit() {
+    auto scan = empty_scan();
+    for (unsigned angle = 0; angle < scan.size(); ++angle) {
+        const double bearing = angle * 0.9 * pi / 180;
+        const bool hits_object = angle >= 22 && angle <= 49;
+        const double range = hits_object ? std::max(2 / std::cos(bearing), 1 / std::sin(bearing)) : 0;
+        for (auto &sample : scan[angle]) {
+            sample.volume_intensity = hits_object && sample.center_range_m >= range + 0.08
+                                        ? 0.0003 : 0.01;
+        }
+        if (hits_object) {
+            pulse(scan[angle], range, 0.03, 1, 0);
+        }
+    }
+    pulse(scan[180], 3, 0.03, 3, 0);
+    viewer::InferenceOptions options;
+    options.pool_size_m = {20, 10};
+    using viewer::ObjectEvidence;
+    options.object_evidence = ObjectEvidence::ShadowContour;
+    const auto fit = viewer::infer_pool(scan, options);
+    check(fit.walls.empty() && fit.objects.size() == 1,
+          "contour mode sees a connected face without walls and rejects isolated bright returns");
+    const auto &object = fit.objects.front();
+    check(object.contour && object.contour->corner && object.shadow_supported,
+          "a bright L with a measured dark region yields shape and shadow evidence");
+    const auto corner = (*object.contour->corner)[1];
+    check(std::hypot(corner[0] - 2, corner[1] - 1) < 0.15,
+          "the estimated corner stays near the visible intersection");
+    options.object_evidence = viewer::toggle_object_evidence(options.object_evidence, ObjectEvidence::Shadow);
+    const auto contour_only = viewer::infer_pool(scan, options);
+    check(contour_only.objects.size() == 1 && contour_only.objects.front().contour &&
+              !contour_only.objects.front().shadow_supported,
+          "turning shadow off keeps contour detection active");
+    options.object_evidence = viewer::toggle_object_evidence(options.object_evidence, ObjectEvidence::Contour);
+    check(viewer::infer_pool(scan, options).objects.empty(), "all methods can be turned off");
+    options.object_evidence = viewer::toggle_object_evidence(options.object_evidence, ObjectEvidence::Contour);
+    options.object_evidence = viewer::toggle_object_evidence(options.object_evidence, ObjectEvidence::Echo);
+    options.object_evidence = viewer::toggle_object_evidence(options.object_evidence, ObjectEvidence::Shadow);
+    check(options.object_evidence == ObjectEvidence::All, "all three methods can be enabled independently");
+    for (unsigned angle = 0; angle < scan.size(); ++angle) {
+        if (angle < 22 || angle > 49) {
+            scan[angle].clear();
+        }
+    }
+    const auto partial = viewer::infer_pool(scan, options);
+    check(partial.objects.size() == 1 && !partial.objects.front().shadow_supported,
+          "unmeasured adjacent angles do not count as shadow evidence");
+}
+
+void joins_only_aligned_contour_fragments() {
+    auto scan = empty_scan();
+    for (unsigned angle = 0; angle < scan.size(); ++angle) {
+        const double bearing = angle * 0.9 * pi / 180;
+        if ((angle >= 389 && angle <= 399) || (angle >= 2 && angle <= 11)) {
+            pulse(scan[angle], 2 / std::cos(bearing), 0.03, 1, 0);
+        }
+        if (angle >= 2 && angle <= 11) {
+            pulse(scan[angle], 2.6 / std::cos(bearing), 0.03, 1, 0);
+        }
+    }
+    viewer::InferenceOptions options;
+    options.object_evidence = viewer::ObjectEvidence::Contour;
+    options.pool_size_m = {20, 10};
+    const auto found = viewer::infer_pool(scan, options);
+    check(found.objects.size() == 2 && found.objects.front().support_angles == 21,
+          "one interrupted face is rejoined while a neighboring face stays separate");
+}
+
 void object_persistence_and_wall_masks() {
     std::vector<viewer::ObjectTrack> tracks;
     for (unsigned frame = 0; frame < 4; ++frame) {
@@ -426,6 +494,8 @@ int main() {
         olympic_pool_with_particle_clutter();
         known_pool_and_objects();
         shadows_from_mixed_profiles();
+        contours_and_shadow_without_wall_fit();
+        joins_only_aligned_contour_fragments();
         object_persistence_and_wall_masks();
         std::cout << "PASS: signal-only rectangular prior, stronger ghosts, scatter, channel-sum "
                      "invariance, partial/empty abstention, long pulses and large-pool clutter\n";

@@ -30,6 +30,74 @@ void finish_route_job(viewer::Model &model) {
     check(!model.route_scan_pending(), "asynchronous route scan must finish within the bounded test poll");
 }
 
+void stationary_contour_stack_uses_independent_frames() {
+    viewer::Model model({});
+    auto config = model.config;
+    config.settings.range_samples = 200;
+    config.settings.receiver_noise_mean = 1e-12;
+    check(model.apply(config, 0), "stationary stack fixture applies");
+    model.set_object_evidence(viewer::ObjectEvidence::Contour);
+    const auto original = model.scan[0];
+    const auto revision = model.scan_revision;
+    model.toggle_object_stack();
+    check(model.object_stack.has_value() && model.scan_revision == revision,
+          "stacking retains the raw acquisition and does not count as a new tracking view");
+    auto second = config, third = config;
+    ++second.settings.receiver_seed;
+    third.settings.receiver_seed += 2;
+    second.settings.water_time_s += 1;
+    third.settings.water_time_s += 2;
+    const auto b = sonar::simulate_ping(second, 0).profile;
+    const auto c = sonar::simulate_ping(third, 0).profile;
+    bool filtered_a_sample = false;
+    for (std::size_t i = 0; i < original.size(); ++i) {
+        const double first = original[i].combined_intensity();
+        std::array levels{first, b[i].combined_intensity(), c[i].combined_intensity()};
+        std::sort(levels.begin(), levels.end());
+        check((*model.object_stack)[0][i].combined_intensity() == levels[1] &&
+                  model.scan[0][i].combined_intensity() == first,
+              "each stacked bin uses the median of three measured values");
+        filtered_a_sample |= levels[1] != first;
+    }
+    check(filtered_a_sample, "independent receiver noise changes some stacked bins");
+    check(model.apply(config, 0) && !model.object_stack, "new scans invalidate the stack");
+}
+
+void object_orbit_selects_target_and_counts_scans() {
+    viewer::Model model({});
+    auto config = model.config;
+    config.obstacle_count = 2;
+    config.varied_obstacles = 1;
+    config.moving_obstacle_count = 2;
+    config.obstacle_time_s = 2;
+    check(model.apply(config, 0), "apply two objects for orbit");
+    model.set_route_pattern(viewer::RoutePattern::ObjectOrbit);
+    model.select_next_orbit_object();
+    check(model.orbit_object == 2, "select the second object");
+    model.set_route_playing(true);
+    check(model.route_playing, "the selected object has a clear orbit");
+    const auto waypoint = model.route_waypoint(0);
+    const auto obstacle = sonar::obstacle_boxes(config)[1];
+    const auto center = (obstacle.min_m + obstacle.max_m) * 0.5;
+    near((model.route_waypoint(0) + model.route_waypoint(viewer::Model::route_steps / 2)) * 0.5,
+         center, "opposite orbit waypoints are centred on the selected object");
+    model.tick(viewer::Model::route_step_seconds);
+    finish_route_job(model);
+    near(model.config.pose.position_m, waypoint, "the first orbit scan is acquired on the planned waypoint");
+    check(model.orbit_stats.scans == 1 && model.orbit_stats.found <= model.orbit_stats.fixes,
+          "one completed scan contributes one orbit observation");
+    model.set_route_playing(false);
+    model.set_route_playing(true);
+    model.tick(viewer::Model::route_step_seconds);
+    finish_route_job(model);
+    check(model.orbit_stats.scans == 2, "resuming continues the same lap");
+    check(model.config.obstacle_time_s == config.obstacle_time_s,
+          "orbit compares each viewpoint against the same moving-object snapshot");
+    model.select_next_orbit_object();
+    check(!model.route_playing && model.orbit_object == 1 && model.orbit_stats.scans == 0,
+          "selecting a new object clears scores from the previous target");
+}
+
 void estimated_route_steers_from_the_fix() {
     viewer::Model model({});
     check(model.estimate.walls.size() == 4, "estimated route fixture has a complete pool fit");
@@ -110,6 +178,19 @@ void timed_route_calibrates_before_moving() {
     finish_route_job(model);
     check(model.sweep && model.sweep->headings > 0 && model.sweep->headings <= 100,
           "the route returns to the selected partial coverage after calibration");
+
+    viewer::Model scripted({});
+    auto absorbing = scripted.config;
+    absorbing.pool.wall_reflection = 0;
+    absorbing.pool.floor_reflection = 0;
+    absorbing.pool.surface_reflection = 0;
+    check(scripted.apply(absorbing, 0), "absorbing pool fixture applies");
+    scripted.set_sweep_coverage(25);
+    scripted.set_route_playing(true);
+    check(scripted.route_calibrating, "the scripted route starts its calibration sweep");
+    scripted.tick(scripted.calibration_remaining_s + 0.01);
+    check(scripted.route_playing && !scripted.route_calibrating && scripted.estimate.walls.empty(),
+          "the scripted route can move when the sweep has no localization fix");
 }
 
 void saved_setups_restore_scene_and_viewer_options() {
@@ -299,6 +380,8 @@ int main() {
                   errors.percentile(95) == 3.0,
               "percentiles use nearest rank over measured errors");
         object_accuracy_and_parallel_scan();
+        stationary_contour_stack_uses_independent_frames();
+        object_orbit_selects_target_and_counts_scans();
         estimated_route_steers_from_the_fix();
         timed_route_calibrates_before_moving();
         saved_setups_restore_scene_and_viewer_options();
@@ -755,8 +838,8 @@ int main() {
         check(model.apply(config, model.ping.angle_grad), "explicit apply succeeds while route worker is busy");
         const auto applied_revision = model.scan_revision;
         finish_route_job(model);
-        check(!model.route_playing && model.scan_revision == applied_revision,
-              "explicit apply invalidates route work and prevents a stale commit");
+        check(model.route_playing && model.scan_revision == applied_revision,
+              "explicit apply resumes the scripted route and prevents a stale commit");
         model.set_route_playing(true);
         model.tick(0.2);
         check(model.move_stationary({3.2, 2.1, 0}), "manual movement supersedes in-flight route work");

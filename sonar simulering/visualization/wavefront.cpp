@@ -94,7 +94,7 @@ double transport_energy(const WavefrontRay &ray, sonar::Vec3 unfolded, sonar::Ve
         }
     }
     const double range = std::max(1.0, traveled_m);
-    return std::exp(log_energy) / (range * range);
+    return ray.launch_gain * std::exp(log_energy) / (range * range);
 }
 
 void append_folded_chord(WavefrontFrame &frame, std::size_t first, std::size_t second,
@@ -158,6 +158,13 @@ void sample_box_scene(const GeometricWavefront &geometry, double traveled_m, Wav
         double remaining = traveled_m;
         double box_survival = 1;
         double log_survival = 0;
+        bool curved_contact = false;
+        const auto coherence = [&](const sonar::RayContact &contact, double mu) {
+            return geometry.settings.surface_model == sonar::SurfaceModel::Legacy &&
+                   contact.obstacle_roughness_m < 0
+                ? 1 - geometry.settings.backscatter_fraction
+                : sonar::contact_surface_response(geometry.settings, contact, mu).coherent_share;
+        };
         std::uint64_t path = 14695981039346656037ULL;
         unsigned segment = 0;
         while (remaining > 0 && segment < contact_limit) {
@@ -173,14 +180,27 @@ void sample_box_scene(const GeometricWavefront &geometry, double traveled_m, Wav
             ++segment;
             path = (path ^ ((static_cast<std::uint64_t>(contact.obstacle_id) << 6) | contact.mask)) *
                    1099511628211ULL;
+            if (contact.mask == 0) {
+                const double mu = sonar::dot(direction, contact.curved_normal);
+                box_survival *= contact.obstacle_reflection * coherence(contact, std::abs(mu));
+                direction = sonar::reflect(direction, contact.curved_normal);
+                curved_contact = true;
+            }
             for (unsigned face = 0; face < 6; ++face) {
                 if (!(contact.mask & (1U << face))) {
                     continue;
                 }
                 // Incidence is unchanged by axis-aligned reflections. Reuse the
                 // wall/roughness weights; box faces use the box material instead.
-                if (contact.obstacle_id) {
-                    box_survival *= sonar::obstacle_reflection * ray.coherent[face / 2];
+                if (curved_contact) {
+                    const double material = contact.obstacle_id ? contact.obstacle_reflection
+                        : face == 4 ? geometry.pool.floor_reflection
+                        : face == 5 ? geometry.pool.surface_reflection : geometry.pool.wall_reflection;
+                    box_survival *= material * coherence(contact, std::abs(coordinate(direction, face / 2)));
+                } else if (contact.obstacle_id) {
+                    const double share = contact.obstacle_roughness_m < 0 ? ray.coherent[face / 2]
+                        : coherence(contact, std::abs(coordinate(direction, face / 2)));
+                    box_survival *= contact.obstacle_reflection * share;
                 } else {
                     log_survival += ray.log_face_survival[face];
                 }
@@ -195,7 +215,8 @@ void sample_box_scene(const GeometricWavefront &geometry, double traveled_m, Wav
         }
         const double range = std::max(1.0, traveled_m);
         const double energy = remaining > 0 ? 0
-            : box_survival * std::exp(log_survival - geometry.absorption_per_m * traveled_m) /
+            : ray.launch_gain * box_survival *
+                std::exp(log_survival - geometry.absorption_per_m * traveled_m) /
                 (range * range);
         paths.push_back(path);
         frame.points.push_back({ray.ray_id, ray.ray_id / geometry.vertical_rays,
@@ -241,18 +262,22 @@ GeometricWavefront make_wavefront(const sonar::Config &config, unsigned angle_gr
                               {},
                               config.settings.absorption_per_m,
                               config.pool,
-                              sonar::obstacle_boxes(config)};
+                              sonar::scene_boxes(config),
+                              config.settings};
     result.rays.reserve(static_cast<std::size_t>(horizontal_rays) * vertical_rays);
+    const double extent = sonar::beam_extent_scale(config.settings);
     for (unsigned horizontal = 0; horizontal < horizontal_rays; ++horizontal) {
-        const double azimuth = (angle_grad * 0.9 + ((horizontal + 0.5) / horizontal_rays - 0.5) *
-                                                       sonar::horizontal_beam_width_deg) *
-                               radians;
+        const double azimuth_offset = ((horizontal + 0.5) / horizontal_rays - 0.5) *
+                                      sonar::horizontal_beam_width_deg * extent;
+        const double azimuth = (angle_grad * 0.9 + azimuth_offset) * radians;
         for (unsigned vertical = 0; vertical < vertical_rays; ++vertical) {
-            const double elevation =
-                ((vertical + 0.5) / vertical_rays - 0.5) * sonar::vertical_beam_width_deg * radians;
+            const double elevation_deg = ((vertical + 0.5) / vertical_rays - 0.5) *
+                                         sonar::vertical_beam_width_deg * extent;
+            const double elevation = elevation_deg * radians;
             const sonar::Vec3 local{std::cos(elevation) * std::cos(azimuth),
                                     std::cos(elevation) * std::sin(azimuth), std::sin(elevation)};
             WavefrontRay ray{horizontal * vertical_rays + vertical, rotate(local, config.pose)};
+            ray.launch_gain = sonar::beam_gain(config.settings, azimuth_offset, elevation_deg);
             for (unsigned face = 0; face < 6; ++face) {
                 const double mu = std::abs(coordinate(ray.direction, face / 2));
                 const double material = face == 4   ? config.pool.floor_reflection

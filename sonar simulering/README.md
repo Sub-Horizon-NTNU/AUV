@@ -11,12 +11,21 @@ The example uses **geometrically received paths**: sampled specular returns and 
 See the [pool estimation benchmark](docs/benchmarks/README.md) for results from
 expected pool conditions and deliberate stress scenarios, plus reproduction commands.
 
-In **Settings → Pool**, use **Boxes** for 0–15 boxes and **Moving** to select how
+In **Settings → Pool**, use **Objects** for 0–30 objects and **Moving** to select how
 many follow seeded paths. Apply the draft to recompute the scan. Config files
 support `obstacle_count`, `moving_obstacle_count`, `obstacle_seed` and
 `obstacle_time_s`. The original three- and six-box layouts are preserved with
 motion off. Use **Advance time 10 s** under **Current** to compare snapshots at
-the same sonar pose. Route playback advances moving boxes automatically.
+the same sonar pose. Route playback advances moving objects automatically
+except during **Object orbit**, which freezes the scene. Cycle the route
+pattern to **Object orbit**, select the target with the object button and
+choose **Play route** to see target errors.
+
+Use **Layout** (`varied_obstacles`) to switch between fixed boxes (0),
+classic mix (1) and mixed materials (2). The mixed layouts include spheres,
+cylinders, plates and boxes. Mixed materials adds wider size variation,
+rotated plates and boxes, and per-object reflection and roughness.
+See [mixed benchmark results](docs/benchmarks/README.md#mixed-objects-2026-12-12).
 
 Box faces return echoes and block paths through them. **Wavefront** reflects
 from the same boxes and clips visual mesh links across box shadows. Each emitted
@@ -229,12 +238,16 @@ not count as fresh position estimates.
 
 ### Object tracking
 
-Use **Estimated pool**, then **Settings → Object filter** to choose **Echo**,
-**Shadow** or **Echo + shadow**. Shadow modes look for a
+Use **Estimated pool**, then **Settings → Object filter** to toggle **Echo**,
+**Shadow** and **Contour** independently. Contours use image contrast and
+connected edges. When more than six tracks are visible, hover over a marker
+to see its confidence score. This score does not measure position error.
+Shadow modes look for a
 sustained drop in the mixed profile inside a full wall fit. Purple diamonds
 are shadow-only candidates and cyan diamonds mark paired echoes and shadows.
 Shadow modes keep experimental tracks out of wall-fit feedback. Live-test
-CSV values for `object_evidence` are 0 for Echo, 1 for Shadow and 2 for both.
+CSV values for `object_evidence` are 0 for Echo, 1 for Shadow, 2 for both,
+3 for Contour, 4 for Echo + Contour, 5 for Shadow + Contour, 6 for all and 7 for none.
 Adjacent shadow edges must form a continuous front at compatible ranges. The
 candidate stays on that front. Shadow-only tracks require observations from
 viewpoints at least 0.35 m apart with a bearing change of at least 8°.
@@ -340,7 +353,9 @@ Edit [examples/pool.cfg](examples/pool.cfg). The format is `key=value`, with `#`
 
 The pool frame is right-handed: x/y are horizontal, z points up, the floor is z=0 and water surface is z=`pool_depth_m`. Local +x is the unrotated beam axis; positive head angle rotates toward local +y. CLI angles are integer gradians 0–399, with 1 gradian = 0.9 degrees. Launch azimuth/elevation fields are in the local sonar frame; path positions are in the pool frame. Positive pitch follows the stated right-handed rotation, pointing local +x toward negative pool z at +90 degrees.
 
-The nominal fan is 2° horizontally × 25° vertically, sampled at cell midpoints with normalized cosine-of-elevation solid-angle weights. It is a uniform beam approximation. All supported bounds and defaults are defined in [the API](include/sonar/simulator.hpp) and `validate()` in [simulator.cpp](src/simulator.cpp).
+The default fan is uniform over 2° horizontally × 25° vertically, sampled at cell midpoints with normalized solid-angle weights. **Settings → Receiver → Beam: tapered** (`beam_taper=1`) uses a separable cosine-squared power pattern. The nominal widths are the full one-way half-power widths, and the model reaches zero gain at twice the half-power angle on either side. The numerical model weights both transmit and receive directions. The wavefront shows the one-way taper when energy fading is enabled. This approximation has no sidelobes and is uncalibrated.
+
+**Settings → Pool → Fixture** adds steps at the x=0 end or a submerged bench at the y=0 wall. Apply the draft to update the ray paths and sonar image. Fixtures reflect and block sound using the same collision logic as obstacles. Estimated pool still receives mixed profiles and uses a rectangular pool prior. The config controls are `pool_fixture=0` (none), `1` (steps), `2` (bench), and `fixture_reflection` (relative energy coefficient from 0 to 1). The fixtures are separate from the scored test boxes.
 
 ## Calculation
 

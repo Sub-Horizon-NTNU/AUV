@@ -20,7 +20,7 @@ namespace viewer {
 
 enum class Projection { Perspective, Top, Side };
 enum class Channel { Combined, Direct, Multipath, Volume };
-enum class RoutePattern { Ellipse, FigureEight, WallPass, Zigzag };
+enum class RoutePattern { Ellipse, FigureEight, WallPass, Zigzag, ObjectOrbit };
 enum class SettingsTab { Pool, Scattering, Current, Receiver, ObjectFilter, Saved };
 enum class TransportTab { Play, Settings, Coords };
 enum class RouteControl { Scripted, Estimated };
@@ -173,6 +173,8 @@ struct Model {
     void load_latest_test(const std::filesystem::path &directory);
     FilterStrength filter_strength{FilterStrength::Balanced};
     ObjectEvidence object_evidence{ObjectEvidence::Echo};
+    std::optional<ScanProfiles> object_stack;
+    bool inverse_object_image{};
     bool short_rescan{};
     SectorRescan sector;
     unsigned sweep_coverage{}; // Zero selects a stationary snapshot.
@@ -196,6 +198,14 @@ struct Model {
     bool route_motion_bias{};
     std::deque<NavigationSample> navigation_trail;
     double route_worst_error_m{};
+    unsigned orbit_object{1};
+    struct OrbitStats {
+        unsigned scans{}, fixes{}, found{};
+        double sum_error_m{}, worst_error_m{};
+        std::optional<double> last_error_m;
+        std::optional<double> last_footprint_gap_m;
+    } orbit_stats;
+    void select_next_orbit_object();
     void set_route_pattern(RoutePattern pattern);
     void set_route_control(RouteControl control);
     bool estimated_pool{};
@@ -257,6 +267,7 @@ struct Model {
     void set_estimated_pool(bool enabled);
     void set_filter_strength(FilterStrength strength);
     void set_object_evidence(ObjectEvidence evidence);
+    void toggle_object_stack();
     void set_short_rescan(bool enabled);
     void set_route_playing(bool enabled);
     bool route_scan_pending() const;
@@ -321,6 +332,9 @@ struct Model {
     void start_calibration(unsigned step);
     bool route_entering{};
     void begin_route();
+    bool prepare_orbit();
+    void score_orbit_sample();
+    std::optional<std::array<sonar::Vec3, route_steps>> orbit_waypoints;
     double route_elapsed_s{};
     double route_obstacle_time_s{};
     std::uint64_t route_generation{};
@@ -349,6 +363,6 @@ double return_fraction(const sonar::Echo &echo);
 sonar::Vec3 path_position(const sonar::Echo &echo, double fraction);
 // Uses the existing pool-frame first segment, preserving the core pose transform.
 sonar::Vec3 apparent_position(const sonar::Echo &echo);
-std::string contacts(const sonar::Echo &echo);
+std::string contacts(const sonar::Echo &echo, const sonar::Config &config);
 
 } // namespace viewer

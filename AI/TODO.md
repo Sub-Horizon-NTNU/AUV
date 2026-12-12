@@ -41,5 +41,8 @@ These are known gaps or later steps from the [project instructions](../sonar%20s
 
 - [ ] Check the VS Code workflow end to end on a Windows development PC. Exercise the build shortcut, visualizer task and F5 with an actual breakpoint.
 - [ ] Measure the pool dimensions and the sonar pose. Save the values and acquisition settings with the measurements before comparing profiles.
-- [ ] Compare measured Ping360 returns to the example simulation. Start with a level stationary ping at a known wall distance, then use full scans to assess the scattering and wall estimates.
-- [ ] Consider synthetic IMU and DVL data and sensor fusion when the project advances beyond stationary sonar simulation.
+
+## Deferred until hardware testing
+
+- [ ] Replay measured Ping360 returns through the simulator's estimator. Start with level stationary pings at measured wall distances.
+- [ ] Add synthetic IMU and DVL streams and compare route drift with and without sonar updates. Use hardware measurements to inform sensor settings.

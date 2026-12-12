@@ -91,6 +91,7 @@ auto numeric_fields(Scene &config) {
         {"water_current_y_m_s", &config.settings.water_current_y_m_s},
         {"water_time_s", &config.settings.water_time_s},
         {"obstacle_time_s", &config.obstacle_time_s},
+        {"fixture_reflection", &config.fixture_reflection},
         {"receiver_radius_m", &config.settings.receiver_radius_m},
     };
 }
@@ -99,6 +100,9 @@ template <class Scene>
 auto count_fields(Scene &config) {
     return std::map<std::string, decltype(&config.obstacle_count)>{
         {"obstacle_count", &config.obstacle_count},
+        {"varied_obstacles", &config.varied_obstacles},
+        {"pool_fixture", &config.pool_fixture},
+        {"beam_taper", &config.settings.beam_taper},
         {"moving_obstacle_count", &config.moving_obstacle_count},
         {"obstacle_seed", &config.obstacle_seed},
         {"horizontal_rays", &config.settings.horizontal_rays},
@@ -252,15 +256,21 @@ void write_csv(const Config &config, unsigned angle_grad, bool full_scan,
                    << echo.arrival_azimuth_deg << ',' << echo.arrival_elevation_deg << '\n';
             for (std::size_t vertex_id = 0; vertex_id < echo.path.size(); ++vertex_id) {
                 const auto &vertex = echo.path[vertex_id];
+                const bool fixture = vertex.obstacle_id > config.obstacle_count;
                 paths << ping_id << ',' << echo_id << ',' << vertex_id << ',' << vertex.position_m.x
                       << ',' << vertex.position_m.y << ',' << vertex.position_m.z << ','
                       << static_cast<unsigned>(vertex.surface_mask) << ','
                       << (vertex.volume_scatter ? "particle"
-                          : vertex.obstacle_id ? "box-" + std::to_string(vertex.obstacle_id) + ":" +
-                                                     surface_labels(vertex.surface_mask)
+                          : fixture ? "fixture-" + std::to_string(vertex.obstacle_id - config.obstacle_count) +
+                                          ":" + surface_labels(vertex.surface_mask)
+                          : vertex.obstacle_id ? std::string(config.varied_obstacles ? "object-" : "box-") +
+                                                     std::to_string(vertex.obstacle_id) + ":" +
+                                                     (vertex.surface_mask ? surface_labels(vertex.surface_mask)
+                                                                          : "reflector")
                                                : surface_labels(vertex.surface_mask))
                       << ','
                       << (vertex.volume_scatter ? "volume"
+                          : fixture            ? "fixture"
                           : vertex.obstacle_id  ? "obstacle"
                           : vertex.surface_mask ? "surface"
                                                 : "sonar")

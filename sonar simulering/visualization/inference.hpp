@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -12,7 +13,11 @@ namespace viewer {
 
 using ScanProfiles = std::array<std::vector<sonar::RangeBin>, 400>;
 enum class FilterStrength { Relaxed, Balanced, Strict };
-enum class ObjectEvidence { Echo, Shadow, Combined };
+// Existing values are stored in saved setups and live-test CSV files.
+enum class ObjectEvidence { Echo, Shadow, Combined, Contour, EchoContour, ShadowContour, All, None };
+bool has_object_evidence(ObjectEvidence enabled, ObjectEvidence method);
+ObjectEvidence toggle_object_evidence(ObjectEvidence enabled, ObjectEvidence method);
+bool uses_contours(ObjectEvidence evidence);
 using PointXY = std::array<double, 2>;
 struct HeadingPose {
     PointXY origin{}; // Ping origin in the scan-end sonar frame.
@@ -69,11 +74,18 @@ struct EstimatedWall {
     double rms_residual_m{};
 };
 
+struct ObjectContour {
+    std::vector<PointXY> edge;
+    std::vector<std::array<PointXY, 2>> shadow_spans;
+    std::optional<std::array<PointXY, 3>> corner;
+};
+
 struct EstimatedObject {
     std::array<double, 2> center_xy_m{};
     unsigned support_angles{};
     bool echo_supported{true};
     bool shadow_supported{};
+    std::optional<ObjectContour> contour{};
 };
 
 struct TrackObservation {
@@ -140,6 +152,7 @@ void retain_previous_walls(PoolEstimate &current, const PoolEstimate &previous,
  */
 PoolEstimate infer_pool(const ScanProfiles &profiles, const InferenceOptions &options = {});
 std::vector<EstimatedObject> infer_sector_objects(const ScanProfiles &profiles,
-    const PoolEstimate &broad_estimate, const InferenceOptions &options);
+    const PoolEstimate &broad_estimate, const InferenceOptions &options,
+    const ScanProfiles *contour_profiles = nullptr);
 
 } // namespace viewer

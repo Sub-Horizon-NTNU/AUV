@@ -60,6 +60,9 @@ bool receiver_changed_at_same_pose(const sonar::Config &old, const sonar::Config
            old.pose.roll_deg == next.pose.roll_deg && old.obstacle_count == next.obstacle_count &&
            old.moving_obstacle_count == next.moving_obstacle_count &&
            old.obstacle_seed == next.obstacle_seed && old.obstacle_time_s == next.obstacle_time_s &&
+           old.varied_obstacles == next.varied_obstacles &&
+           old.pool_fixture == next.pool_fixture && old.fixture_reflection == next.fixture_reflection &&
+           a.beam_taper == b.beam_taper &&
            a.max_range_m == b.max_range_m && a.range_samples == b.range_samples &&
            a.sound_speed_m_s == b.sound_speed_m_s && a.transmit_duration_us == b.transmit_duration_us &&
            a.water_time_s == b.water_time_s;
@@ -165,7 +168,9 @@ SavedViewerSettings read_viewer_settings(const std::string &header) {
         }
     }
     std::string extra;
-    if (input >> extra || options.filter > 2 || options.evidence > 2 || options.route > 3 ||
+    if (input >> extra || options.filter > 2 ||
+        options.evidence > static_cast<unsigned>(ObjectEvidence::None) ||
+        options.route > static_cast<unsigned>(RoutePattern::ObjectOrbit) ||
         options.control > 1 || options.angle > 399 || options.channel > 3 || options.projection > 2 ||
         options.coverage > 100 || options.speed == 0 || options.speed > 16 ||
         (options.speed & (options.speed - 1)) != 0 ||
@@ -515,9 +520,7 @@ void Model::refresh_accuracy(bool count_sample) {
         const auto &p = tracks[ti].pool_xy;
         for (std::size_t bi = 0; bi < boxes.size(); ++bi) {
             const auto &box = boxes[bi];
-            const PointXY nearest{std::clamp(p[0], box.min_m.x, box.max_m.x),
-                                  std::clamp(p[1], box.min_m.y, box.max_m.y)};
-            const double gap = point_distance(p, nearest);
+            const double gap = sonar::obstacle_footprint_gap_m(box, p[0], p[1]);
             if (gap <= 1) {
                 const PointXY center{(box.min_m.x + box.max_m.x) / 2,
                                      (box.min_m.y + box.max_m.y) / 2};
@@ -574,9 +577,15 @@ void Model::install_snapshot(ScanSnapshot snapshot, bool preserve_playback, bool
         snapshot.config.obstacle_time_s != config.obstacle_time_s ||
         snapshot.config.settings.water_time_s != config.settings.water_time_s;
     config = snapshot.config;
+    if (!preserve_playback) {
+        orbit_waypoints.reset();
+        orbit_stats = {};
+        orbit_object = std::clamp(orbit_object, 1U, std::max(1U, config.obstacle_count));
+    }
     draft = next_draft;
     ping = std::move(snapshot.ping);
     scan = std::move(snapshot.profiles);
+    object_stack.reset();
     scan_heading_step = snapshot.stationary_step;
     sweep = std::move(snapshot.sweep);
     scan_reference = snapshot.reference;
@@ -742,7 +751,8 @@ void Model::start_live_test(const std::filesystem::path &directory) {
                        "route_control,route_motion_bias,target_x_m,target_y_m,navigation_x_m,"
                        "navigation_y_m,route_error_m,navigation_fresh_fix,route_approach,"
                        "short_rescan,sector_headings,sector_pulse_us,broad_pulse_us,"
-                       "sweep_coverage_percent,captured_headings,sweep_window_s\n";
+                       "sweep_coverage_percent,captured_headings,sweep_window_s,obstacle_layout,"
+                       "pool_fixture,beam_taper,surface_roughness_m\n";
         record_test_sample();
     } catch (const std::exception &failure) {
         live_test.error = failure.what();
@@ -902,7 +912,9 @@ void Model::record_test_sample() {
     test_output << ',' << short_rescan << ',' << sector.headings << ',' << sector.pulse_us
                 << ',' << receiver.transmit_duration_us << ',' << (sweep ? sweep_coverage : 0) << ','
                 << (sweep ? sweep->headings : 400 / scan_heading_step) << ','
-                << (sweep ? sweep->window_seconds : 0) << '\n';
+                << (sweep ? sweep->window_seconds : 0) << ',' << config.varied_obstacles << ','
+                << config.pool_fixture << ',' << receiver.beam_taper << ','
+                << receiver.surface_roughness_m << '\n';
     test_output.flush();
     if (!test_output) {
         live_test.error = "Local test write failed; recording stopped.";
@@ -918,8 +930,8 @@ void Model::record_test_sample() {
 }
 
 bool Model::apply(const sonar::Config &candidate, unsigned angle) {
-    const bool resume_estimated_route = (route_playing || route_calibrating) &&
-                                        route_control == RouteControl::Estimated;
+    const bool resume_route = route_playing || route_calibrating;
+    const bool resume_pulse = playing;
     const bool same_navigation_frame = route_control == RouteControl::Estimated &&
         config.pool.length_m == candidate.pool.length_m && config.pool.width_m == candidate.pool.width_m &&
         config.pool.depth_m == candidate.pool.depth_m && config.pose.yaw_deg == candidate.pose.yaw_deg &&
@@ -943,11 +955,12 @@ bool Model::apply(const sonar::Config &candidate, unsigned angle) {
         }
         set_route_playing(false);
         install_snapshot(std::move(snapshot), false, receiver_changed);
+        playing = resume_pulse;
         if (previous_navigation && !pool_coordinates(estimate).center_xy_m) {
             position_anchor = PositionAnchor{*previous_navigation, config.pose.position_m,
                                              config.pose.yaw_deg, route_command_position};
         }
-        if (resume_estimated_route) {
+        if (resume_route) {
             set_route_playing(true);
         }
         return true;
@@ -1347,12 +1360,61 @@ void Model::set_object_evidence(ObjectEvidence evidence) {
     set_inference_options(filter_strength, evidence, short_rescan);
 }
 
+void Model::toggle_object_stack() {
+    if (route_playing || sweep || config.moving_obstacle_count) {
+        status = "Stacking needs a stationary snapshot with static obstacles.";
+        return;
+    }
+    if (object_stack) {
+        object_stack.reset();
+    } else {
+        auto second = config, third = config;
+        ++second.settings.receiver_seed;
+        third.settings.receiver_seed += 2;
+        second.settings.water_time_s = std::min(3600.0, config.settings.water_time_s + 1);
+        third.settings.water_time_s = std::min(3600.0, config.settings.water_time_s + 2);
+        ScanProfiles stack;
+        trace_headings(scan.size(), scan_worker_count(), [&](std::size_t heading) {
+            const auto &first = scan[heading];
+            if (first.empty()) {
+                return;
+            }
+            const auto next = sonar::simulate_ping(second, static_cast<unsigned>(heading)).profile;
+            const auto last = sonar::simulate_ping(third, static_cast<unsigned>(heading)).profile;
+            auto &output = stack[heading];
+            output.resize(first.size());
+            for (std::size_t bin = 0; bin < first.size(); ++bin) {
+                const double b = next[bin].combined_intensity(), c = last[bin].combined_intensity();
+                output[bin].center_range_m = first[bin].center_range_m;
+                // The stack is a combined image. The original labelled channels stay in scan.
+                output[bin].direct_intensity = std::clamp(first[bin].combined_intensity(),
+                                                           std::min(b, c), std::max(b, c));
+            }
+        });
+        object_stack = std::move(stack);
+    }
+    if (uses_contours(object_evidence)) {
+        const auto options = inference_options(config, filter_strength, object_evidence);
+        estimate.objects = infer_sector_objects(scan, estimate, options, object_stack ? &*object_stack : nullptr);
+        sector = short_rescan ? scan_object_sectors(config, filter_strength, object_evidence, estimate,
+                                                    scan_worker_count()) : SectorRescan{};
+    }
+    ++estimate_revision;
+    status = object_stack ? "Median of 3 stationary scans (simulated t, t+1 s, t+2 s)."
+                          : "Using the original scan for contours.";
+}
+
 void Model::set_short_rescan(bool enabled) {
     set_inference_options(filter_strength, object_evidence, enabled);
 }
 
 void Model::set_inference_options(FilterStrength strength, ObjectEvidence evidence, bool use_rescan) {
     if (strength != filter_strength || evidence != object_evidence || use_rescan != short_rescan) {
+        if (route_pattern == RoutePattern::ObjectOrbit) {
+            set_route_playing(false);
+            orbit_waypoints.reset();
+            orbit_stats = {};
+        }
         invalidate_route_work();
         const bool refit_walls = strength != filter_strength;
         if (refit_walls) {
@@ -1368,11 +1430,12 @@ void Model::set_inference_options(FilterStrength strength, ObjectEvidence eviden
             scene_position_error_sum_m = 0;
             scene_position_worst_m = 0;
             scene_position_count = 0;
-        } else {
+        }
+        if (!refit_walls || object_stack) {
             auto options = inference_options(config, strength, evidence);
             options.heading_poses = sweep ? &sweep->poses : nullptr;
             estimate.objects = estimate.held_walls ? std::vector<EstimatedObject>{}
-                : infer_sector_objects(scan, estimate, options);
+                : infer_sector_objects(scan, estimate, options, object_stack ? &*object_stack : nullptr);
         }
         sector = use_rescan ? scan_object_sectors(config, strength, evidence, estimate, scan_worker_count())
                             : SectorRescan{};
@@ -1412,6 +1475,8 @@ sonar::Vec3 Model::route_waypoint(unsigned index) const {
         x = out_and_back;
         y = 1 - 4 * std::abs(std::fmod(3 * fraction, 1.0) - 0.5);
         break;
+    case RoutePattern::ObjectOrbit:
+        return orbit_waypoints ? (*orbit_waypoints)[index % route_steps] : config.pose.position_m;
     }
     return {half_x + 0.65 * (half_x - margin) * x,
             half_y + 0.65 * (half_y - margin) * y, config.pose.position_m.z};
@@ -1428,7 +1493,7 @@ std::optional<sonar::Vec3> Model::estimated_route_position() const {
 }
 
 std::optional<sonar::Vec3> Model::try_route_motion(sonar::Config &next, sonar::Vec3 command) const {
-    const auto boxes = sonar::obstacle_boxes(next);
+    const auto boxes = sonar::scene_boxes(next);
     const auto start = config.pose.position_m;
     const double bias_angle = route_motion_bias ? 2.0 : 0.0;
     const double bias_scale = route_motion_bias ? 1.03 : 1.0;
@@ -1474,9 +1539,11 @@ void Model::set_route_pattern(RoutePattern pattern) {
         const bool resume = route_playing || route_calibrating;
         set_route_playing(false);
         route_pattern = pattern;
+        orbit_waypoints.reset();
+        orbit_stats = {};
         navigation_trail.clear();
         route_worst_error_m = 0;
-        set_route_playing(resume);
+        set_route_playing(resume && pattern != RoutePattern::ObjectOrbit);
     }
 }
 
@@ -1492,11 +1559,122 @@ void Model::set_route_playing(bool enabled) {
         return;
     }
     invalidate_route_work();
+    if (route_pattern == RoutePattern::ObjectOrbit) {
+        if (prepare_orbit()) {
+            route_elapsed_s = 0;
+            position_dragging = false;
+            move_sonar_mode = false;
+            position_anchor.reset();
+            route_playing = true;
+            status = "Object orbit: one scan per waypoint with the object positions held.";
+        }
+        return;
+    }
     if (sweep_coverage) {
         start_calibration(calibration_step);
         return;
     }
     begin_route();
+}
+
+void Model::select_next_orbit_object() {
+    if (config.obstacle_count > 1) {
+        set_route_playing(false);
+        orbit_object = orbit_object % config.obstacle_count + 1;
+        orbit_waypoints.reset();
+        orbit_stats = {};
+    }
+}
+
+bool Model::prepare_orbit() {
+    if (orbit_waypoints && orbit_stats.scans < route_steps) {
+        // A paused job may have been dropped before its scan was installed.
+        route_index = orbit_stats.scans;
+        return true;
+    }
+    if (config.obstacle_count == 0) {
+        status = "Object orbit needs at least one object. Add objects in Pool and apply the draft.";
+        return false;
+    }
+    const auto boxes = sonar::scene_boxes(config);
+    const auto &target = boxes[orbit_object - 1];
+    const auto center = (target.min_m + target.max_m) * 0.5;
+    const auto half = (target.max_m - target.min_m) * 0.5;
+    const double extent = target.shape == sonar::ObstacleShape::Sphere ||
+                          target.shape == sonar::ObstacleShape::Cylinder
+        ? half.x : std::hypot(half.x, half.y);
+    const double minimum_radius = extent + sonar::minimum_range_m + 0.1 + config.settings.receiver_radius_m;
+    auto probe = config;
+    std::array<sonar::Vec3, route_steps> plan;
+    for (const double extra : {0.85, 0.45, 0.0, 1.25}) {
+        bool blocked = false;
+        for (std::size_t index = 0; index < plan.size(); ++index) {
+            const double angle = static_cast<double>(index) * 6.283185307179586 / route_steps;
+            const double radius = minimum_radius + extra;
+            probe.pose.position_m = center + sonar::Vec3{radius * std::cos(angle), radius * std::sin(angle), 0};
+            try {
+                sonar::validate(probe);
+            } catch (const std::invalid_argument &) {
+                blocked = true;
+                break;
+            }
+            plan[index] = probe.pose.position_m;
+        }
+        if (blocked) {
+            continue;
+        }
+        for (std::size_t index = 0; index < plan.size(); ++index) {
+            blocked |= sonar::obstacle_blocks_segment(boxes, plan[index], plan[(index + 1) % plan.size()]);
+        }
+        if (!blocked) {
+            orbit_waypoints = plan;
+            orbit_stats = {};
+            route_index = 0;
+            return true;
+        }
+    }
+    status = "No clear orbit around this object. Try another target or fewer objects.";
+    return false;
+}
+
+void Model::score_orbit_sample() {
+    ++orbit_stats.scans;
+    orbit_stats.last_error_m.reset();
+    orbit_stats.last_footprint_gap_m.reset();
+    const auto origin = pool_coordinates(estimate).center_xy_m;
+    if (!origin || estimate_rejected || estimate.held_walls) {
+        return;
+    }
+    ++orbit_stats.fixes;
+    const auto pool_center = rotate_xy(*origin, config.pose.yaw_deg);
+    const auto boxes = sonar::obstacle_boxes(config);
+    const auto &target = boxes[orbit_object - 1];
+    const auto center = (target.min_m + target.max_m) * 0.5;
+    constexpr double gate_m = 0.5;
+    double best_center_error = std::numeric_limits<double>::infinity();
+    for (const auto &object : estimate.objects) {
+        const auto p = rotate_xy(object.center_xy_m, config.pose.yaw_deg);
+        const double x = p[0] + config.pool.length_m / 2 - pool_center[0];
+        const double y = p[1] + config.pool.width_m / 2 - pool_center[1];
+        const double gap = sonar::obstacle_footprint_gap_m(target, x, y);
+        const double center_error = std::hypot(x - center.x, y - center.y);
+        if (gap > gate_m || center_error >= best_center_error) {
+            continue;
+        }
+        const auto closer_to_other = std::any_of(boxes.begin(), boxes.end(), [&](const auto &other) {
+            return &other != &target && sonar::obstacle_footprint_gap_m(other, x, y) < gap;
+        });
+        if (!closer_to_other) {
+            best_center_error = center_error;
+            orbit_stats.last_error_m = center_error;
+            orbit_stats.last_footprint_gap_m = gap;
+        }
+    }
+    if (orbit_stats.last_error_m) {
+        ++orbit_stats.found;
+        orbit_stats.sum_error_m += *orbit_stats.last_error_m;
+        orbit_stats.worst_error_m = std::max(orbit_stats.worst_error_m, *orbit_stats.last_error_m);
+    }
 }
 
 void Model::start_calibration(unsigned step) {
@@ -1563,7 +1741,7 @@ void Model::advance_route(double seconds) {
             position_anchor.reset();
             route_command_position = {};
             install_snapshot(std::move(calibration), true);
-            if (center) {
+            if (center || route_control == RouteControl::Scripted) {
                 begin_route();
             } else {
                 status = "Calibration finished without a two-axis fix. Route remains paused.";
@@ -1575,18 +1753,20 @@ void Model::advance_route(double seconds) {
         return;
     }
     if (route_playing) {
-        const bool estimated = route_control == RouteControl::Estimated;
+        const bool orbit = route_pattern == RoutePattern::ObjectOrbit;
+        const bool estimated = !orbit && route_control == RouteControl::Estimated;
+        const bool every_waypoint = estimated || orbit;
         const double elapsed =
             route_elapsed_s + std::min(seconds, route_steps * route_step_seconds);
-        const auto steps = estimated
+        const auto steps = every_waypoint
             ? static_cast<unsigned>(elapsed >= route_step_seconds && !route_scan_pending())
             : static_cast<unsigned>(elapsed / route_step_seconds);
-        route_elapsed_s = estimated ? std::clamp(elapsed - steps * route_step_seconds, 0.0,
+        route_elapsed_s = every_waypoint ? std::clamp(elapsed - steps * route_step_seconds, 0.0,
                                                  route_step_seconds)
                                      : std::fmod(elapsed, route_step_seconds);
         if (steps > 0) {
             auto next = config;
-            if (next.moving_obstacle_count > 0) {
+            if (!orbit && next.moving_obstacle_count > 0) {
                 route_obstacle_time_s = std::min(86400.0, route_obstacle_time_s + steps * route_step_seconds);
                 next.obstacle_time_s = route_obstacle_time_s;
             }
@@ -1631,7 +1811,8 @@ void Model::advance_route(double seconds) {
                     sonar::validate(next);
                 }
                 pending_route = RouteRequest{next, ping.angle_grad, filter_strength, object_evidence,
-                                             route_generation, navigation, short_rescan, sweep_coverage};
+                                             route_generation, navigation, short_rescan,
+                                             orbit ? 0U : sweep_coverage};
             } catch (const std::invalid_argument &) {
                 pending_route.reset();
             }
@@ -1643,6 +1824,13 @@ void Model::advance_route(double seconds) {
             auto completed = route_future.get();
             if (route_playing && route_job_generation == route_generation) {
                 install_snapshot(std::move(completed), true, false, route_job_navigation);
+                if (route_pattern == RoutePattern::ObjectOrbit) {
+                    score_orbit_sample();
+                    if (orbit_stats.scans == route_steps) {
+                        set_route_playing(false);
+                        status = "Object orbit complete.";
+                    }
+                }
             }
         } catch (const std::exception &failure) {
             if (route_playing && route_job_generation == route_generation) {
@@ -1812,12 +2000,17 @@ double route_transport_energy(const sonar::Config &config, const sonar::Echo &ec
             continue;
         }
         const auto mask = contact.surface_mask;
+        if (contact.obstacle_id) {
+            energy *= contact.obstacle_reflection >= 0 ? contact.obstacle_reflection
+                : contact.obstacle_id > config.obstacle_count ? config.fixture_reflection
+                                                              : sonar::obstacle_reflection;
+            continue;
+        }
         for (unsigned face = 0; face < 6; ++face) {
             if (!(mask & (1U << face))) {
                 continue;
             }
-            energy *= contact.obstacle_id ? sonar::obstacle_reflection
-                      : face == 4         ? config.pool.floor_reflection
+            energy *= face == 4         ? config.pool.floor_reflection
                       : face == 5         ? config.pool.surface_reflection
                                           : config.pool.wall_reflection;
         }
@@ -2017,7 +2210,7 @@ sonar::Vec3 apparent_position(const sonar::Echo &echo) {
     return start + delta * (echo.apparent_range_m / sonar::length(delta));
 }
 
-std::string contacts(const sonar::Echo &echo) {
+std::string contacts(const sonar::Echo &echo, const sonar::Config &config) {
     if (echo.kind == sonar::EchoKind::Volume) {
         return "particle " + std::to_string(echo.scatterer_id) + " (single scattering)";
     }
@@ -2028,7 +2221,12 @@ std::string contacts(const sonar::Echo &echo) {
         }
         bool first = true;
         if (echo.path[vertex].obstacle_id) {
-            result += "Box " + std::to_string(echo.path[vertex].obstacle_id) + ": ";
+            const auto id = echo.path[vertex].obstacle_id;
+            result += id > config.obstacle_count ? "Fixture: "
+                                                 : "Object " + std::to_string(id) + ": ";
+            if (echo.path[vertex].surface_mask == 0) {
+                result += "reflector";
+            }
         }
         for (unsigned face = 0; face < 6; ++face) {
             if ((echo.path[vertex].surface_mask & (1U << face)) != 0) {

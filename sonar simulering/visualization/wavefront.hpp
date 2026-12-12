@@ -35,6 +35,7 @@ struct WavefrontRay {
     // Cached logarithms of coherent energy survival at xmin,xmax,ymin,ymax,floor,surface.
     std::array<double, 6> log_face_survival{};
     std::array<double, 3> coherent{};
+    double launch_gain{1.0};
 };
 
 /**
@@ -61,6 +62,7 @@ struct GeometricWavefront {
     double absorption_per_m{};
     sonar::Pool pool;
     std::vector<sonar::ObstacleBox> boxes; // Frozen at launch for this diagnostic.
+    sonar::Settings settings;
 
 
     /// One-way propagation window Rmax/c seconds, independent of any selected echo.

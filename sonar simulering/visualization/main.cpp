@@ -311,7 +311,8 @@ int main(int argc, char **argv) {
             if (loaded.texture.id != 0) {
                 graphics.font = loaded;
                 graphics.owns_font = loaded.texture.id != GetFontDefault().texture.id;
-                SetTextureFilter(graphics.font.texture, TEXTURE_FILTER_BILINEAR);
+                GenTextureMipmaps(&graphics.font.texture);
+                SetTextureFilter(graphics.font.texture, TEXTURE_FILTER_TRILINEAR);
             }
         }
         viewer::CameraInput camera_input;

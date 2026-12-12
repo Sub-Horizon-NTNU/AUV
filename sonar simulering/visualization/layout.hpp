@@ -33,7 +33,7 @@ inline Layout calculate_layout(int width, int height, bool profile_open = false)
     const float scale = std::clamp(std::min(w / 1440.0F, h / 900.0F), 0.78F, 1.45F);
     const float margin = 16 * scale;
     const float gap = 12 * scale;
-    const float header_h = 72 * scale;
+    const float header_h = 64 * scale;
     const float footer_h = 34 * scale;
     const float right_w = std::clamp(w * 0.34F, 400.0F, 500.0F);
     const float left_w = w - 2 * margin;
@@ -45,15 +45,17 @@ inline Layout calculate_layout(int width, int height, bool profile_open = false)
     const float top = header_h;
     const Box ray{margin, top, half_w, visual_h};
     const Box image_panel{margin + half_w + gap, top, half_w, visual_h};
-    const float image_size = std::max(40.0F, std::min(half_w - 32 * scale, visual_h - 148 * scale));
-    const Box image{image_panel.x + (half_w - image_size) / 2, image_panel.y + 68 * scale,
+    const float toolbar = 2 * std::max(25.0F, 29 * scale) + 20 * scale;
+    const float image_top = toolbar + 22;
+    const float image_size = std::min(half_w - 28 * scale, visual_h - image_top - 32 * scale);
+    const Box image{image_panel.x + (half_w - image_size) / 2, image_panel.y + image_top,
                     image_size, image_size};
     const float right_x = w - margin - right_w;
     const float drawer_h = std::min(available_h, 490.0F);
     return {scale,
             {margin, margin, w - 2 * margin, header_h - margin},
             ray,
-            {ray.x + 1, ray.y + 71 * scale, ray.width - 2, ray.height - 104 * scale},
+            {ray.x + 1, ray.y + toolbar, ray.width - 2, ray.height - toolbar - 32 * scale},
             image_panel,
             image,
             {margin, top + visual_h + gap, left_w, transport_h},

@@ -19,6 +19,8 @@ struct SonarTexture {
     Channel channel{Channel::Combined};
     SonarImageMode mode{SonarImageMode::Display};
     bool estimated_pool{};
+    bool stacked{};
+    bool inverted{};
     double gain_db{};
     double dynamic_range_db{};
     // One byte per range sample, with a row per heading.

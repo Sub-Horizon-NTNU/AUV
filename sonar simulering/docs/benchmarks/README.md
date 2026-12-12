@@ -1,5 +1,47 @@
 # Pool position estimation benchmark
 
+## Mixed objects, 2026-12-12
+
+The [156 individual scans](mixed.csv) use Balanced, the known 50 × 25 m pool
+dimensions, 3 m depth, 50 m range, 400 headings and Echo + Shadow + Contour.
+Each row starts fresh, without tracking history, sector rescans or motion
+compensation. These are single-scan candidates. Live Test also scores tracks
+retained across scans, so its percentages are not directly comparable.
+
+| Layout | Scans | Unique hits / objects | Within 50 cm of centre | Duplicate / unrelated candidates | Mean centre error on hits | XY fixes | Median / worst XY error |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fixed 6 | 12 | 60/72 (83.3%) | 8/72 | 106 / 112 | 112.3 cm | 10/12 | 1.57 / 33.21 cm |
+| Classic 6 | 36 | 185/216 (85.6%) | 183/216 | 8 / 249 | 18.6 cm | 36/36 | 1.44 / 2.08 cm |
+| Mixed materials 6 | 36 | 161/216 (74.5%) | 158/216 | 32 / 295 | 20.3 cm | 36/36 | 1.45 / 2.34 cm |
+| Mixed materials 15 | 36 | 398/540 (73.7%) | 391/540 | 79 / 311 | 19.6 cm | 36/36 | 1.21 / 13.07 cm |
+| Mixed materials 30 | 36 | 683/1080 (63.2%) | 646/1080 | 121 / 358 | 22.5 cm | 36/36 | 1.50 / 22.93 cm |
+
+Each layout uses the 12 Balanced normal cases below, with shallow X moved
+from 32 to 34 m in every layout to clear fixed box 2. Seeds 45, 7 and 42
+vary the mixed shapes and materials at fixed locations. Static fixed boxes
+ignore the seed and run once. Several cases reuse the same pose with different
+water or wall settings. These counts do not represent independent pool trials.
+
+For scoring only, rotate candidates into pool XY using the true pose. Assign
+each to the nearest footprint less than 0.50 m away. Keep the smallest centre
+error per object and count other matches as duplicates. Unrelated candidates
+fall outside every gate. The denominator includes occluded objects. Mean error
+weights each unique hit equally. Blank errors mean no match or no two-axis fix.
+The sonar XY error measures the inferred pool centre in the local frame.
+
+- With the same seed 45 and six objects, fixed, classic and mixed materials
+  placed 8, 66 and 56 of 72 centres within 50 cm respectively. Large boxes
+  often produced a hit far from the centre. Size, orientation and reflection
+  properties change together, so the comparison cannot isolate material effects.
+- With 30 objects, the three centre scans found 68/90 objects versus 43/90
+  near the corner. The corner also produced the largest mixed XY error
+  (22.93 cm, seed 7). Across all mixed-material scans 106/108 fixes fell
+  within 10 cm. This assumes a known rectangular pool and a level sensor.
+- At the off-centre pose with 30 objects, adding 128 weak point scatterers
+  raised unrelated candidates from 27 to 70 across three seeds. Hits fell
+  from 57 to 52. Median XY error changed from 1.57 to 1.61 cm. A good wall
+  fit alone gives little assurance that an individual candidate is real.
+
 The 2026-12-02 run covered 23 scenarios and 69 filter evaluations. Each scenario
 uses one simulated 400-heading scan. Relaxed, Balanced and Strict process the
 same combined profiles. The batch starts from [pool.cfg](../../examples/pool.cfg)
@@ -242,6 +284,7 @@ cmake --build build-pool-benchmark --config Release --target sonar_pool_benchmar
 ./build-pool-benchmark/sonar_pool_benchmark examples/pool.cfg --balanced-normal
 ./build-pool-benchmark/sonar_pool_benchmark examples/pool.cfg --balanced-obstacles
 ./build-pool-benchmark/sonar_pool_benchmark examples/pool.cfg --balanced-six-obstacles
+./build-pool-benchmark/sonar_pool_benchmark examples/pool.cfg --mixed > docs/benchmarks/mixed.csv
 ```
 
 The recorded run used GCC 13.1 on Windows with Ninja. With that build the

@@ -658,7 +658,295 @@ std::vector<EstimatedObject> shadow_fronts(const std::vector<Point> &edges,
     return objects;
 }
 
-std::vector<EstimatedObject> estimate_objects(const ScanProfiles &profiles,
+double edge_distance(PointXY a, PointXY b) {
+    return std::hypot(a[0] - b[0], a[1] - b[1]);
+}
+
+PointXY scan_point(double range, unsigned heading, const InferenceOptions &options) {
+    const auto pose = heading_pose(options, heading);
+    const double angle = (heading * 0.9 + pose.yaw_deg) * radians;
+    return {pose.origin[0] + range * std::cos(angle), pose.origin[1] + range * std::sin(angle)};
+}
+
+void join_contour_fragments(std::vector<EstimatedObject> &objects, double resolution_m) {
+    // Reconnect short breaks in the same reflecting face. The gap must follow the
+    // local direction on both sides, which keeps parallel fronts at other ranges apart.
+    const double gap_limit = std::clamp(3 * resolution_m, 0.12, 0.45);
+    const double perpendicular_limit = std::clamp(resolution_m, 0.035, 0.12);
+    for (std::size_t i = 0; i < objects.size(); ++i) {
+        auto &a = objects[i];
+        for (std::size_t j = i + 1; j < objects.size();) {
+            auto &b = objects[j];
+            auto &first = *a.contour;
+            auto &second = *b.contour;
+            std::optional<std::pair<bool, bool>> join;
+            double closest = gap_limit;
+            if (!first.corner || !second.corner) {
+                for (bool reverse_first : {false, true}) {
+                    for (bool reverse_second : {false, true}) {
+                        const auto &f = first.edge;
+                        const auto &s = second.edge;
+                        const auto p = reverse_first ? f.front() : f.back();
+                        const auto q = reverse_second ? s.back() : s.front();
+                        const auto before = reverse_first ? f[2] : f[f.size() - 3];
+                        const auto after = reverse_second ? s[s.size() - 3] : s[2];
+                        const double gap = edge_distance(p, q);
+                        const double f_length = edge_distance(p, before), s_length = edge_distance(after, q);
+                        if (gap >= closest || std::min(f_length, s_length) < 0.04) {
+                            continue;
+                        }
+                        const PointXY u{(p[0] - before[0]) / f_length, (p[1] - before[1]) / f_length};
+                        const PointXY v{(after[0] - q[0]) / s_length, (after[1] - q[1]) / s_length};
+                        const PointXY d{q[0] - p[0], q[1] - p[1]};
+                        if (u[0] * v[0] + u[1] * v[1] >= 0.87 &&
+                            u[0] * d[0] + u[1] * d[1] >= 0 &&
+                            std::abs(u[0] * d[1] - u[1] * d[0]) <= perpendicular_limit &&
+                            std::abs(v[0] * d[1] - v[1] * d[0]) <= perpendicular_limit) {
+                            join = {reverse_first, reverse_second};
+                            closest = gap;
+                        }
+                    }
+                }
+            }
+            if (!join) {
+                ++j;
+                continue;
+            }
+            if (join->first) {
+                std::reverse(first.edge.begin(), first.edge.end());
+            }
+            if (join->second) {
+                std::reverse(second.edge.begin(), second.edge.end());
+            }
+            first.edge.insert(first.edge.end(), second.edge.begin(), second.edge.end());
+            first.shadow_spans.insert(first.shadow_spans.end(), second.shadow_spans.begin(),
+                                     second.shadow_spans.end());
+            if (!first.corner) {
+                first.corner = second.corner;
+            }
+            const double count = a.support_angles + b.support_angles;
+            for (std::size_t axis = 0; axis < a.center_xy_m.size(); ++axis) {
+                a.center_xy_m[axis] = (a.center_xy_m[axis] * a.support_angles +
+                                      b.center_xy_m[axis] * b.support_angles) / count;
+            }
+            a.support_angles += b.support_angles;
+            a.shadow_supported |= b.shadow_supported || first.shadow_spans.size() >= 2;
+            objects.erase(objects.begin() + static_cast<std::ptrdiff_t>(j));
+            j = i + 1;
+        }
+    }
+}
+
+std::vector<EstimatedObject> contour_objects(const ScanProfiles &profiles, const PoolEstimate &wall_fit,
+                                             const InferenceOptions &options) {
+    const double bin_width = wall_fit.bin_width_m;
+    if (bin_width <= 0) {
+        return {};
+    }
+    double strongest = 0;
+    for (const auto &row : profiles) {
+        for (const auto &sample : row) {
+            strongest = std::max(strongest, total(sample));
+        }
+    }
+    const double floor = strongest * 1e-8;
+    const auto guard = static_cast<std::size_t>(std::ceil(options.pulse_width_m / bin_width)) + 1;
+    const double wall_margin = std::max(0.20, 3 * wall_fit.range_uncertainty_m);
+    const bool detect_shadow = has_object_evidence(options.object_evidence, ObjectEvidence::Shadow);
+    struct EdgeSample {
+        unsigned heading;
+        std::size_t bin;
+        PointXY point;
+        bool visited{};
+    };
+    std::array<std::vector<EdgeSample>, 400> edges;
+    // Detect the leading edge of each bright strip on the original measured grid.
+    for (unsigned heading = 0; heading < edges.size(); ++heading) {
+        const auto &row = profiles[heading];
+        bool previous = false;
+        for (std::size_t bin = guard + 2; bin + guard + 2 < row.size(); ++bin) {
+            double before = 0, after = 0;
+            for (std::size_t k = 0; k < 3; ++k) {
+                before += total(row[bin - guard - k]);
+                after += total(row[bin + guard + k]);
+            }
+            const double range = row[bin].center_range_m - bin_width / 2;
+            const double background = std::max(before, after) / 3;
+            const bool bright = range >= options.minimum_range_m &&
+                                total(row[bin]) > std::max(floor, 3 * background);
+            if (bright && !previous) {
+                const auto point = scan_point(range, heading, options);
+                if (std::all_of(wall_fit.walls.begin(), wall_fit.walls.end(), [&](const auto &wall) {
+                        return wall.offset_m - wall.normal_x * point[0] - wall.normal_y * point[1] >
+                               wall_margin;
+                    })) {
+                    edges[heading].push_back({heading, bin, point});
+                }
+            }
+            previous = bright;
+        }
+    }
+
+    std::vector<EstimatedObject> objects;
+    const auto side_row = [&](unsigned heading, int direction) -> const std::vector<sonar::RangeBin> * {
+        for (int step = 2; step <= 8; ++step) {
+            const auto &row = profiles[static_cast<unsigned>((static_cast<int>(heading) +
+                                                              direction * step + 400) % 400)];
+            if (!row.empty()) {
+                return &row;
+            }
+        }
+        return nullptr;
+    };
+    for (auto &row : edges) {
+        for (auto &seed : row) {
+            if (seed.visited) {
+                continue;
+            }
+            seed.visited = true;
+            std::vector<EdgeSample *> group{&seed};
+            Support angles;
+            for (std::size_t index = 0; index < group.size(); ++index) {
+                const auto &p = *group[index];
+                angles.set(p.heading);
+                for (int direction : {-1, 1}) {
+                    for (int step = 1; step <= 4; ++step) {
+                        const auto heading = static_cast<unsigned>(
+                            (static_cast<int>(p.heading) + direction * step + 400) % 400);
+                        if (profiles[heading].empty()) {
+                            continue;
+                        }
+                        const double arc = profiles[p.heading][p.bin].center_range_m * step * 0.9 * radians;
+                        const double gap = std::max({0.14, 3 * bin_width, 1.8 * arc});
+                        for (auto &next : edges[heading]) {
+                            if (!next.visited && edge_distance(p.point, next.point) <= gap) {
+                                next.visited = true;
+                                group.push_back(&next);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            if (angles.count() < 3 || angles.count() > 95 || group.size() > 2 * angles.count()) {
+                continue;
+            }
+            // Start after the largest angular gap so a face crossing heading 0 stays whole.
+            std::sort(group.begin(), group.end(), [](auto a, auto b) { return a->heading < b->heading; });
+            std::size_t start = 0;
+            unsigned largest_gap = 0;
+            for (std::size_t i = 0; i < group.size(); ++i) {
+                const auto next = (i + 1) % group.size();
+                const unsigned gap = (group[next]->heading + 400 - group[i]->heading) % 400;
+                if (gap > largest_gap) {
+                    largest_gap = gap;
+                    start = next;
+                }
+            }
+            std::rotate(group.begin(), group.begin() + static_cast<std::ptrdiff_t>(start), group.end());
+            if (400 - largest_gap > 95) {
+                continue;
+            }
+
+            ObjectContour contour;
+            PointXY center{};
+            for (const auto *p : group) {
+                contour.edge.push_back(p->point);
+                center[0] += p->point[0];
+                center[1] += p->point[1];
+            }
+            const auto first = contour.edge.front(), last = contour.edge.back();
+            const double span = edge_distance(first, last);
+            const double max_span = options.pool_size_m[1] > 0
+                ? std::max(2.0, 0.22 * std::min(options.pool_size_m[0], options.pool_size_m[1])) : 5.0;
+            if (span < std::max(0.08, bin_width) || span > max_span) {
+                continue;
+            }
+            const auto line_error = [&](std::size_t begin, std::size_t end) {
+                const auto a = contour.edge[begin], b = contour.edge[end];
+                const double length = edge_distance(a, b);
+                if (length == 0) {
+                    return std::numeric_limits<double>::infinity();
+                }
+                double sum = 0;
+                for (std::size_t i = begin + 1; i < end; ++i) {
+                    const auto p = contour.edge[i];
+                    const double error = ((p[0] - a[0]) * (b[1] - a[1]) -
+                                          (p[1] - a[1]) * (b[0] - a[0])) / length;
+                    sum += error * error;
+                }
+                return std::sqrt(sum / static_cast<double>(end - begin + 1));
+            };
+            const double tolerance = std::max(0.07, 2 * wall_fit.range_uncertainty_m);
+            const auto last_index = group.size() - 1;
+            const double straight_error = line_error(0, last_index);
+            double best_corner_error = std::min(tolerance, 0.7 * straight_error);
+            for (std::size_t i = 2; i + 2 <= last_index; ++i) {
+                const auto corner = contour.edge[i];
+                const double a = edge_distance(first, corner), b = edge_distance(corner, last);
+                if (std::min(a, b) < 2 * tolerance) {
+                    continue;
+                }
+                const double cosine = ((first[0] - corner[0]) * (last[0] - corner[0]) +
+                                       (first[1] - corner[1]) * (last[1] - corner[1])) / (a * b);
+                const double error = std::max(line_error(0, i), line_error(i, last_index));
+                if (std::abs(cosine) < 0.48 && error < best_corner_error) {
+                    best_corner_error = error;
+                    contour.corner = std::array{first, corner, last};
+                }
+            }
+            if (!contour.corner && straight_error > tolerance) {
+                continue;
+            }
+
+            const auto *left = detect_shadow ? side_row(group.front()->heading, -1) : nullptr;
+            const auto *right = detect_shadow ? side_row(group.back()->heading, 1) : nullptr;
+            if (left && right) {
+                for (const auto *p : group) {
+                    const auto &source = profiles[p->heading];
+                    const auto begin = p->bin + guard;
+                    const auto end = std::min(source.size(), begin +
+                        static_cast<std::size_t>(std::ceil(1.2 / bin_width)));
+                    auto first_dark = begin;
+                    std::size_t run = 0;
+                    // The end sentinel closes any dark run that reaches the window boundary.
+                    for (auto i = begin; i <= end; ++i) {
+                        const double background = i < end
+                            ? std::min(total((*left)[i]), total((*right)[i])) : 0;
+                        if (background > floor && 2 * total(source[i]) < background) {
+                            if (run++ == 0) {
+                                first_dark = i;
+                            }
+                        } else {
+                            if (run >= 3) {
+                                contour.shadow_spans.push_back({
+                                    scan_point(source[first_dark].center_range_m, p->heading, options),
+                                    scan_point(source[i - 1].center_range_m, p->heading, options)});
+                                break;
+                            }
+                            run = 0;
+                        }
+                    }
+                }
+            }
+            const double count = static_cast<double>(group.size());
+            const bool shadow = contour.shadow_spans.size() >= 2;
+            objects.push_back({{center[0] / count, center[1] / count},
+                               static_cast<unsigned>(angles.count()), true, shadow, std::move(contour)});
+        }
+    }
+    join_contour_fragments(objects, wall_fit.range_uncertainty_m);
+    std::stable_sort(objects.begin(), objects.end(), [](const auto &a, const auto &b) {
+        return a.support_angles + 3 * a.shadow_supported + 2 * a.contour->corner.has_value() >
+               b.support_angles + 3 * b.shadow_supported + 2 * b.contour->corner.has_value();
+    });
+    if (objects.size() > 20) {
+        objects.resize(20);
+    }
+    return objects;
+}
+
+std::vector<EstimatedObject> legacy_objects(const ScanProfiles &profiles,
                                               const std::vector<Point> &echoes,
                                               const PoolEstimate &estimate,
                                               const InferenceOptions &options) {
@@ -687,6 +975,47 @@ std::vector<EstimatedObject> estimate_objects(const ScanProfiles &profiles,
             best->shadow_supported = true;
         } else {
             objects.push_back(shadow);
+        }
+    }
+    return objects;
+}
+
+std::vector<EstimatedObject> estimate_objects(const ScanProfiles &profiles,
+    const std::vector<Point> &echoes, const PoolEstimate &estimate, const InferenceOptions &options,
+    const ScanProfiles *contour_profiles = nullptr) {
+    if (options.object_evidence == ObjectEvidence::None) {
+        return {};
+    }
+    if (!uses_contours(options.object_evidence)) {
+        return legacy_objects(profiles, echoes, estimate, options);
+    }
+    auto contours = contour_objects(contour_profiles ? *contour_profiles : profiles, estimate, options);
+    if (options.object_evidence == ObjectEvidence::Contour) {
+        return contours;
+    }
+    auto legacy = options;
+    legacy.object_evidence = options.object_evidence == ObjectEvidence::EchoContour ? ObjectEvidence::Echo
+        : options.object_evidence == ObjectEvidence::ShadowContour ? ObjectEvidence::Shadow
+                                                                 : ObjectEvidence::Combined;
+    auto objects = legacy_objects(profiles, echoes, estimate, legacy);
+    const double gate = std::max(0.5, 3 * estimate.range_uncertainty_m);
+    for (auto &candidate : contours) {
+        auto match = objects.end();
+        double distance = gate;
+        for (auto it = objects.begin(); it != objects.end(); ++it) {
+            const double gap = edge_distance(candidate.center_xy_m, it->center_xy_m);
+            if (!it->contour && gap < distance) {
+                match = it;
+                distance = gap;
+            }
+        }
+        if (match == objects.end()) {
+            objects.push_back(std::move(candidate));
+        } else {
+            match->echo_supported = true;
+            match->shadow_supported |= candidate.shadow_supported;
+            match->support_angles = std::max(match->support_angles, candidate.support_angles);
+            match->contour = std::move(candidate.contour);
         }
     }
     return objects;
@@ -750,6 +1079,28 @@ void retain_wall_echoes(const ScanProfiles &profiles, const InferenceOptions &op
 }
 
 } // namespace
+
+namespace {
+
+unsigned evidence_mask(ObjectEvidence evidence) {
+    return evidence == ObjectEvidence::None ? 0 : static_cast<unsigned>(evidence) + 1;
+}
+
+} // namespace
+
+bool has_object_evidence(ObjectEvidence enabled, ObjectEvidence method) {
+    const auto mask = evidence_mask(method);
+    return mask != 0 && (evidence_mask(enabled) & mask) == mask;
+}
+
+ObjectEvidence toggle_object_evidence(ObjectEvidence enabled, ObjectEvidence method) {
+    const auto mask = evidence_mask(enabled) ^ evidence_mask(method);
+    return mask == 0 ? ObjectEvidence::None : static_cast<ObjectEvidence>(mask - 1);
+}
+
+bool uses_contours(ObjectEvidence evidence) {
+    return has_object_evidence(evidence, ObjectEvidence::Contour);
+}
 
 void InferenceOptions::set_strength(FilterStrength strength) {
     switch (strength) {
@@ -912,8 +1263,11 @@ void retain_previous_walls(PoolEstimate &current, const PoolEstimate &previous,
 }
 
 std::vector<EstimatedObject> infer_sector_objects(const ScanProfiles &profiles,
-    const PoolEstimate &broad_estimate, const InferenceOptions &options) {
-    if (broad_estimate.status != PoolInferenceStatus::SupportedRectangle) {
+    const PoolEstimate &broad_estimate, const InferenceOptions &options,
+    const ScanProfiles *contour_profiles) {
+    if (options.object_evidence == ObjectEvidence::None ||
+        (!uses_contours(options.object_evidence) &&
+         broad_estimate.status != PoolInferenceStatus::SupportedRectangle)) {
         return {};
     }
     double bin_width = 0, range = 0;
@@ -923,7 +1277,7 @@ std::vector<EstimatedObject> infer_sector_objects(const ScanProfiles &profiles,
     sector_frame.walls = broad_estimate.walls;
     sector_frame.bin_width_m = bin_width;
     sector_frame.range_uncertainty_m = bin_width + options.pulse_width_m;
-    return bin_width > 0 ? estimate_objects(profiles, echoes, sector_frame, options)
+    return bin_width > 0 ? estimate_objects(profiles, echoes, sector_frame, options, contour_profiles)
                          : std::vector<EstimatedObject>{};
 }
 
@@ -954,6 +1308,9 @@ PoolEstimate infer_pool(const ScanProfiles &profiles, const InferenceOptions &op
     result.range_uncertainty_m = result.bin_width_m + options.pulse_width_m;
     result.message = "Insufficient cross-angle wall evidence; no pool inferred.";
     if (points.size() < options.minimum_support_angles) {
+        if (uses_contours(options.object_evidence)) {
+            result.objects = contour_objects(profiles, result, options);
+        }
         return result;
     }
     const double tolerance = std::max(0.04, 2 * result.bin_width_m);
@@ -1013,6 +1370,9 @@ PoolEstimate infer_pool(const ScanProfiles &profiles, const InferenceOptions &op
         }
     }
     if (result.walls.empty()) {
+        if (uses_contours(options.object_evidence)) {
+            result.objects = contour_objects(profiles, result, options);
+        }
         return result;
     }
     result.status = result.walls.size() == 4 ? PoolInferenceStatus::SupportedRectangle

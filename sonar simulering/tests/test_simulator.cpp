@@ -737,6 +737,99 @@ void receiver_path_invariants() {
     }
 }
 
+void mixed_solids() {
+    const sonar::Pool pool;
+    const sonar::ObstacleBox sphere{{4, 2, 1}, {6, 4, 3}, 0.65, sonar::ObstacleShape::Sphere};
+    const sonar::ObstacleBox cylinder{{4, 2, 0.5}, {6, 4, 2.5}, 0.65, sonar::ObstacleShape::Cylinder};
+    const auto sphere_hit = sonar::next_contact({1, 3.6, 2}, {1, 0, 0}, pool, {sphere});
+    near(sphere_hit.distance_m, 3.2, "sphere intersection uses the rounded face");
+    near(sphere_hit.curved_normal.x, -0.8, "sphere normal x at oblique incidence");
+    near(sphere_hit.curved_normal.y, 0.6, "sphere normal y at oblique incidence");
+    const auto cylinder_hit = sonar::next_contact({1, 3.6, 1.5}, {1, 0, 0}, pool, {cylinder});
+    near(cylinder_hit.distance_m, 3.2, "cylinder intersection uses the rounded side");
+    const auto cap = sonar::next_contact({5, 3, 2.8}, {0, 0, -1}, pool, {cylinder});
+    near(cap.distance_m, 0.3, "cylinder cap distance");
+    near(cap.curved_normal.z, 1.0, "cylinder cap outward normal");
+    check(!sonar::obstacle_blocks_segment({sphere}, {1, 3.9, 2.9}, {8, 3.9, 2.9}),
+          "a ray through a corner of the sphere bounds does not make a shadow");
+    auto config = single_ray();
+    config.obstacle_count = 4;
+    config.varied_obstacles = 1;
+    std::stringstream saved;
+    sonar::write_config(saved, config);
+    const auto restored = sonar::read_config(saved);
+    const auto solids = sonar::obstacle_boxes(restored);
+    check(solids.size() == 4 && solids[0].shape == sonar::ObstacleShape::Sphere &&
+          solids[1].shape == sonar::ObstacleShape::Cylinder && solids[2].shape == sonar::ObstacleShape::Plate &&
+          solids[3].shape == sonar::ObstacleShape::Box,
+          "mixed layouts preserve the four shape types across configuration round trips");
+    ++config.obstacle_seed;
+    check(sonar::length(sonar::obstacle_boxes(config)[0].min_m - solids[0].min_m) > 1e-6,
+          "changing the seed changes object dimensions");
+    const double diagonal = std::sqrt(0.5);
+    const sonar::ObstacleBox plate{{4.95, 1.5, 0.8}, {5.05, 3.5, 2.2}, 0.7,
+                                  sonar::ObstacleShape::Plate, diagonal, diagonal, 0.0004};
+    const auto angled = sonar::next_contact({1, 2.5, 1.5}, {1, 0, 0}, pool, {plate});
+    near(angled.distance_m, 4 - 0.05 / diagonal, "rotated plate uses its actual face");
+    const auto reflected = sonar::reflect({1, 0, 0}, angled.curved_normal);
+    near(reflected.y, -1, "rotated plate steers the reflected ray off the incident axis");
+    auto smooth = angled;
+    smooth.obstacle_roughness_m = 0;
+    const auto rough = sonar::contact_surface_response(config.settings, angled, 0.8);
+    const auto polished = sonar::contact_surface_response(config.settings, smooth, 0.8);
+    check(rough.coherent_share < polished.coherent_share && rough.diffuse_return > polished.diffuse_return,
+          "a rougher material transfers more of the reflected energy into diffuse return");
+    config.obstacle_count = 30;
+    config.varied_obstacles = 2;
+    const auto material_mix = sonar::obstacle_boxes(config);
+    check(material_mix.size() == 30 && std::all_of(material_mix.begin(), material_mix.end(),
+              [](const auto &object) { return object.roughness_m > 0; }),
+          "all thirty mixed-material objects have a surface model");
+}
+
+void pool_fixture_and_taper() {
+    auto config = single_ray();
+    config.settings.return_model = sonar::ReturnModel::ReceiverPaths;
+    config.settings.max_outward_hits = 1;
+    config.pose.position_m.z = 0.4;
+    config.pool_fixture = 1;
+    config.fixture_reflection = 0.25;
+
+    std::stringstream serialized;
+    sonar::write_config(serialized, config);
+    const auto restored = sonar::read_config(serialized);
+    check(restored.pool_fixture == 1 && restored.fixture_reflection == 0.25,
+          "fixture settings survive a config round trip");
+
+    const auto specular = [](const sonar::Ping &ping) {
+        const auto echo = std::find_if(ping.echoes.begin(), ping.echoes.end(), [](const auto &entry) {
+            return entry.return_kind == sonar::ReturnKind::SpecularReceiver;
+        });
+        check(echo != ping.echoes.end(), "expected a normal-incidence return");
+        return *echo;
+    };
+    const auto steps = specular(sonar::simulate_ping(config, 200));
+    near(steps.apparent_range_m, 4.30, "second stair riser shadows the end wall");
+    check(steps.path[1].obstacle_id == 2 && sonar::obstacle_boxes(config).empty(),
+          "stair riser appears in acoustic paths outside the scored test obstacles");
+    config.fixture_reflection = 0.50;
+    near(specular(sonar::simulate_ping(config, 200)).relative_intensity / steps.relative_intensity,
+         2.0, "fixture reflection scales the received echo");
+
+    config.pool_fixture = 0;
+    const double uniform_center = specular(sonar::simulate_ping(config, 200)).relative_intensity;
+    const double uniform_offset = specular(sonar::simulate_ping(config, 201)).relative_intensity;
+    near(uniform_offset / uniform_center, 1.0, "uniform beam has constant gain inside the fan");
+
+    config.settings.beam_taper = 1;
+    const double center = specular(sonar::simulate_ping(config, 200)).relative_intensity;
+    const double offset = specular(sonar::simulate_ping(config, 201)).relative_intensity;
+    const double gain = sonar::beam_gain(config.settings, 0.9, 0);
+    near(sonar::beam_gain(config.settings, 1, 0), 0.5, "nominal edge is half power");
+    near(sonar::beam_gain(config.settings, 2, 0), 0.0, "beam vanishes at the outer edge");
+    near(offset / center, gain * gain, "specular return applies both TX and RX taper");
+}
+
 } // namespace
 
 int main() {
@@ -753,6 +846,8 @@ int main() {
         {"volume scattering", volume_scattering},
         {"uniform water backscatter", uniform_water_backscatter},
         {"obstacle echo and shadow", obstacle_echo_and_shadow},
+        {"pool fixture and beam taper", pool_fixture_and_taper},
+        {"mixed solid intersections", mixed_solids},
         {"water current advects scattering", water_current_advects_scattering},
         {"receiver specular geometry", receiver_specular_geometry},
         {"specular sampling and timing", specular_sampling_and_timing},

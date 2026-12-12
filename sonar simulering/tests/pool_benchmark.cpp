@@ -1,24 +1,89 @@
 #include "pool_coordinates.hpp"
 #include "sonar/io.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <exception>
 #include <iomanip>
 #include <iostream>
 #include <string_view>
+#include <vector>
 
 namespace {
 
 constexpr double radians = 3.14159265358979323846 / 180;
 
-void run_case(const char *name, const sonar::Config &config, bool balanced_only = false,
-              bool known_size = false) {
-    const auto &s = config.settings;
-    const auto &p = config.pose;
+viewer::ScanProfiles acquire_scan(const sonar::Config &config) {
     viewer::ScanProfiles scan;
     for (unsigned angle = 0; angle < scan.size(); ++angle) {
         scan[angle] = sonar::simulate_ping(config, angle).profile;
     }
+    return scan;
+}
+
+void compare_object_detectors(const char *name, const sonar::Config &config) {
+    const auto scan = acquire_scan(config);
+    const auto obstacles = sonar::obstacle_boxes(config);
+    viewer::InferenceOptions options;
+    options.pool_size_m = {config.pool.length_m, config.pool.width_m};
+    options.pulse_width_m = config.settings.sound_speed_m_s * config.settings.transmit_duration_us * 0.5e-6;
+    const double yaw = config.pose.yaw_deg * radians;
+    constexpr double match_margin_m = 0.30;
+    for (const auto mode : {viewer::ObjectEvidence::Combined, viewer::ObjectEvidence::All}) {
+        options.object_evidence = mode;
+        const auto estimate = viewer::infer_pool(scan, options);
+        std::vector<bool> hit(obstacles.size());
+        unsigned detected = 0, duplicate = 0, unmatched = 0;
+        for (const auto &object : estimate.objects) {
+            const auto [x, y] = object.center_xy_m;
+            const double px = config.pose.position_m.x + x * std::cos(yaw) - y * std::sin(yaw);
+            const double py = config.pose.position_m.y + x * std::sin(yaw) + y * std::cos(yaw);
+            double best_gap = match_margin_m;
+            std::size_t best = obstacles.size();
+            for (std::size_t i = 0; i < obstacles.size(); ++i) {
+                const double gap = sonar::obstacle_footprint_gap_m(obstacles[i], px, py);
+                if (gap < best_gap) {
+                    best_gap = gap;
+                    best = i;
+                }
+            }
+            if (best == obstacles.size()) {
+                ++unmatched;
+            } else if (hit[best]) {
+                ++duplicate;
+            } else {
+                hit[best] = true;
+                ++detected;
+            }
+        }
+        const auto mode_label = mode == viewer::ObjectEvidence::Combined ? "Echo+Shadow" : "All";
+        std::cout << name << ',' << config.obstacle_seed << ',' << mode_label << ','
+                  << obstacles.size() << ',' << detected << ',' << duplicate << ',' << unmatched << ','
+                  << estimate.walls.size() << '\n';
+    }
+}
+
+void run_detection_cases(sonar::Config config) {
+    std::cout << "case,seed,methods,objects,detected,duplicates,unmatched,walls\n";
+    config.moving_obstacle_count = 0;
+    config.pool_fixture = 0;
+    config.obstacle_count = 0;
+    compare_object_detectors("empty", config);
+    config.obstacle_count = 3;
+    config.varied_obstacles = 0;
+    compare_object_detectors("fixed_three", config);
+    config.obstacle_count = 4;
+    config.varied_obstacles = 1;
+    compare_object_detectors("mixed_four", config);
+    ++config.obstacle_seed;
+    compare_object_detectors("mixed_four", config);
+}
+
+void run_case(const char *name, const sonar::Config &config, bool balanced_only = false,
+              bool known_size = false) {
+    const auto &s = config.settings;
+    const auto &p = config.pose;
+    const auto scan = acquire_scan(config);
     const double yaw = p.yaw_deg * radians;
     const double dx = config.pool.length_m / 2 - p.position_m.x;
     const double dy = config.pool.width_m / 2 - p.position_m.y;
@@ -59,13 +124,79 @@ void run_case(const char *name, const sonar::Config &config, bool balanced_only 
     }
 }
 
-void run_normal_cases(const sonar::Config &base, bool known_size) {
+void measure_objects(const char *name, const sonar::Config &config) {
+    viewer::InferenceOptions options;
+    options.set_strength(viewer::FilterStrength::Balanced);
+    options.pool_size_m = {config.pool.length_m, config.pool.width_m};
+    options.object_evidence = viewer::ObjectEvidence::All;
+    options.pulse_width_m = config.settings.sound_speed_m_s * config.settings.transmit_duration_us * 0.5e-6;
+    const auto estimate = viewer::infer_pool(acquire_scan(config), options);
+    const auto coordinates = viewer::pool_coordinates(estimate);
+    const auto truth = sonar::obstacle_boxes(config);
+    const auto p = config.pose.position_m;
+    const double yaw = config.pose.yaw_deg * radians;
+    const double c = std::cos(yaw), s = std::sin(yaw);
+    // Each footprint can earn one hit. Score the closest centre among duplicate candidates.
+    std::vector<double> errors(truth.size(), -1);
+    unsigned duplicates = 0, unrelated = 0;
+    for (const auto &object : estimate.objects) {
+        const auto [x, y] = object.center_xy_m;
+        const double px = p.x + x * c - y * s, py = p.y + x * s + y * c;
+        double best_gap = 0.50;
+        auto best = truth.size();
+        for (std::size_t i = 0; i < truth.size(); ++i) {
+            const double gap = sonar::obstacle_footprint_gap_m(truth[i], px, py);
+            if (gap < best_gap) {
+                best = i;
+                best_gap = gap;
+            }
+        }
+        if (best == truth.size()) {
+            ++unrelated;
+            continue;
+        }
+        const auto centre = (truth[best].min_m + truth[best].max_m) * 0.5;
+        const double error = std::hypot(px - centre.x, py - centre.y);
+        if (errors[best] >= 0) {
+            ++duplicates;
+            errors[best] = std::min(error, errors[best]);
+        } else {
+            errors[best] = error;
+        }
+    }
+    unsigned hits = 0, close = 0;
+    double sum = 0;
+    for (double error : errors) {
+        if (error >= 0) {
+            ++hits;
+            close += error <= 0.5;
+            sum += error;
+        }
+    }
+    constexpr const char *models[]{"fixed", "classic", "materials"};
+    std::cout << name << ',' << models[config.varied_obstacles] << ',' << config.obstacle_seed
+              << ',' << p.x << ',' << p.y << ',' << p.z << ',' << config.pose.yaw_deg << ','
+              << truth.size() << ',' << hits << ',' << close << ',' << duplicates << ',' << unrelated << ',';
+    if (hits) {
+        std::cout << sum / hits;
+    }
+    std::cout << ',' << estimate.walls.size() << ',';
+    if (coordinates.center_xy_m) {
+        const auto [x, y] = *coordinates.center_xy_m;
+        std::cout << std::hypot(p.x + x * c - y * s - config.pool.length_m / 2,
+                                p.y + x * s + y * c - config.pool.width_m / 2);
+    }
+    std::cout << '\n';
+}
+
+template <typename Evaluate>
+void run_normal_cases(const sonar::Config &base, Evaluate evaluate) {
     const auto run = [&](const char *name, sonar::Vec3 position, double yaw, auto change) {
         auto config = base;
         config.pose.position_m = position;
         config.pose.yaw_deg = yaw;
         change(config.settings);
-        run_case(name, config, true, known_size);
+        evaluate(name, config);
     };
     const auto standard = [](auto &) {};
     const auto gentle = [](auto &s) {
@@ -133,15 +264,48 @@ int main(int argc, char **argv) {
         const bool normal = argc == 3 && std::string_view(argv[2]) == "--balanced-normal";
         const bool obstacles = argc == 3 && std::string_view(argv[2]) == "--balanced-obstacles";
         const bool six_boxes = argc == 3 && std::string_view(argv[2]) == "--balanced-six-obstacles";
-        if (argc != 2 && !normal && !obstacles && !six_boxes) {
+        const bool detection = argc == 3 && std::string_view(argv[2]) == "--compare-object-detection";
+        const bool mixed = argc == 3 && std::string_view(argv[2]) == "--mixed";
+        if (argc != 2 && !normal && !obstacles && !six_boxes && !detection && !mixed) {
             std::cerr << "Usage: sonar_pool_benchmark examples/pool.cfg "
-                         "[--balanced-normal|--balanced-obstacles|--balanced-six-obstacles] [--known-size]\n";
+                         "[--balanced-normal|--balanced-obstacles|--balanced-six-obstacles|"
+                         "--compare-object-detection|--mixed] [--known-size]\n";
             return 1;
         }
         auto base = sonar::read_config(argv[1]);
         if (base.pose.pitch_deg != 0 || base.pose.roll_deg != 0) {
             std::cerr << "Benchmark requires a level base pose\n";
             return 1;
+        }
+        if (mixed) {
+            std::cout << std::setprecision(9)
+                      << "case,model,seed,x_m,y_m,z_m,yaw_deg,objects,hits,within_50cm,duplicates,"
+                         "unrelated,mean_object_error_m,walls,pose_error_m\n";
+            base.moving_obstacle_count = 0;
+            base.pool_fixture = 0;
+            for (unsigned model : {0U, 1U, 2U}) {
+                base.varied_obstacles = model;
+                for (unsigned count : {6U, 15U, 30U}) {
+                    if (model != 2 && count != 6) continue;
+                    base.obstacle_count = count;
+                    for (unsigned seed : {45U, 7U, 42U}) {
+                        base.obstacle_seed = seed;
+                        run_normal_cases(base, [](const char *name, sonar::Config config) {
+                            // The normal shallow pose intersects fixed box two.
+                            if (std::string_view(name) == "mid_pool_shallower") {
+                                config.pose.position_m.x = 34;
+                            }
+                            measure_objects(name, config);
+                        });
+                        if (!model) break; // Static fixed boxes ignore the seed.
+                    }
+                }
+            }
+            return 0;
+        }
+        if (detection) {
+            run_detection_cases(base);
+            return 0;
         }
         std::cout
             << std::setprecision(9)
@@ -151,7 +315,9 @@ int main(int argc, char **argv) {
                "observed_axes,true_center_x_m,true_center_y_m,estimated_center_x_m,"
                "estimated_center_y_m,error_m\n";
         if (normal) {
-            run_normal_cases(base, known_size);
+            run_normal_cases(base, [&](const char *name, const sonar::Config &config) {
+                run_case(name, config, true, known_size);
+            });
             return 0;
         }
         if (obstacles || six_boxes) {
