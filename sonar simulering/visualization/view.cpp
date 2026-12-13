@@ -1,4 +1,5 @@
 #include "view.hpp"
+#include "sonar/robosub.hpp"
 #include "guide.hpp"
 #include "pool_coordinates.hpp"
 #include "rlgl.h"
@@ -22,6 +23,21 @@ constexpr Color cyan{74, 221, 230, 255};
 constexpr Color amber{255, 192, 87, 255};
 constexpr Color ghost{216, 147, 255, 255};
 constexpr Color green{129, 228, 149, 255};
+
+Color course_color(sonar::CoursePart part) {
+    using Part = sonar::CoursePart;
+    switch (part) {
+    case Part::Gate:
+    case Part::SlalomWhite: return WHITE;
+    case Part::SlalomRed: return {255, 89, 85, 255};
+    case Part::Path: return {255, 163, 45, 255};
+    case Part::Recon: return {255, 118, 188, 255};
+    case Part::Deploy: return {255, 202, 107, 255};
+    case Part::Restore: return cyan;
+    case Part::Pinger: return green;
+    }
+    return ghost;
+}
 
 
 constexpr char sonar_fragment_shader[] = R"glsl(#version 330
@@ -110,9 +126,12 @@ void wrapped(Font font, const std::string &value, float x, float y, float width,
     label(font, line, x, y, size, color);
 }
 
+// Resolve hover across all widgets before asking the OS to change cursor.
+bool hand_cursor_requested{};
+
 bool button(Font font, const char *caption, Rectangle area, Vector2 mouse, bool active = false) {
     const bool hovered = CheckCollisionPointRec(mouse, area);
-    if (hovered) SetMouseCursor(MOUSE_CURSOR_POINTING_HAND);
+    hand_cursor_requested |= hovered;
     const Color fill = hovered && IsMouseButtonDown(MOUSE_BUTTON_LEFT) ? Color{68, 99, 120, 255}
                        : active ? (hovered ? Color{37, 104, 116, 255} : Color{27, 81, 94, 255})
                        : hovered ? Color{56, 76, 99, 255} : Color{37, 51, 69, 255};
@@ -269,6 +288,8 @@ void draw_fronts(const Model &model, double pixel_m, Line line, Dot dot, Arrow a
 }
 
 void draw_world3d(const Model &model, RenderTexture2D target, Font font) {
+    const auto ray_config = model.ray_config();
+    const auto tx = ray_config.pose.position_m;
     BeginTextureMode(target);
     ClearBackground(background);
     const auto &pool = model.config.pool;
@@ -278,7 +299,7 @@ void draw_world3d(const Model &model, RenderTexture2D target, Font font) {
     // Keep the physical pool legible; apparent echoes may extend beyond the viewport.
     const float extent = marker_scale;
     const Vector3 pool_center = point({pool.length_m / 2, pool.width_m / 2, pool.depth_m / 2});
-    const Vector3 center = closeup ? point(model.config.pose.position_m -
+    const Vector3 center = closeup ? point(tx -
         sonar::Vec3{0,0,model.config.mount_height_m + 0.08}) : pool_center;
     const float azimuth = model.orbit_deg * DEG2RAD;
     const float elevation = model.camera_pitch_deg * DEG2RAD;
@@ -297,16 +318,18 @@ void draw_world3d(const Model &model, RenderTexture2D target, Font font) {
     DrawCubeWires(pool_center, static_cast<float>(pool.length_m), static_cast<float>(pool.depth_m),
                   static_cast<float>(pool.width_m), Color{110, 145, 168, 255});
     if (model.config.obstacle_count || model.config.pool_fixture || model.config.auv_body) {
-        const auto boxes = sonar::scene_boxes(model.config);
+        const auto boxes = sonar::scene_boxes(ray_config);
         for (std::size_t index = 0; index < boxes.size(); ++index) {
             const bool fixture = index >= model.config.obstacle_count;
             const auto &box = boxes[index];
             const auto size = point(box.max_m - box.min_m);
             const auto box_center = point((box.min_m + box.max_m) * 0.5);
             const bool hull = sonar::is_hull(model.config, static_cast<unsigned>(index + 1));
-            const auto fill = hull ? Color{83, 107, 131, 255} :
+            const bool course_part = !fixture && sonar::is_robosub(model.config.varied_obstacles);
+            const auto fill = course_part ? course_color(sonar::robosub_course(model.config.varied_obstacles).parts[index]) :
+                              hull ? Color{83, 107, 131, 255} :
                               fixture ? Color{44, 82, 91, 255} : Color{70, 56, 84, 255};
-            const auto wire = hull ? WHITE : fixture ? cyan :
+            const auto wire = course_part ? fill : hull ? WHITE : fixture ? cyan :
                 (model.route_pattern == RoutePattern::ObjectOrbit && model.orbit_object == index + 1)
                     ? amber : ghost;
             if (box.shape == sonar::ObstacleShape::Prism) {
@@ -381,19 +404,19 @@ void draw_world3d(const Model &model, RenderTexture2D target, Font font) {
         }
     }
     if (model.config.auv_body) {
-        auto mount = model.config.pose.position_m;
+        auto mount = tx;
         mount.z -= model.config.mount_height_m;
-        DrawCylinderEx(point(mount), point(model.config.pose.position_m), 0.026F, 0.026F, 16, muted);
+        DrawCylinderEx(point(mount), point(tx), 0.026F, 0.026F, 16, muted);
     }
-    DrawSphere(point(model.config.pose.position_m), model.config.auv_body ? 0.045F : marker_scale * 0.018F, cyan);
-    DrawSphereWires(point(model.config.pose.position_m),
+    DrawSphere(point(tx), model.config.auv_body ? 0.045F : marker_scale * 0.018F, cyan);
+    DrawSphereWires(point(tx),
                     static_cast<float>(model.config.settings.receiver_radius_m), 8, 8, green);
     if (const auto *echo = model.echo();
         echo && !model.wavefront_mode && (!model.all_returns || model.received_route(*echo))) {
         if (!model.all_returns) {
             path3d(*echo, true);
         }
-        const auto terminal = echo->path[echo->outward_hits].position_m;
+        const auto terminal = echo->path[echo->return_start_vertex].position_m;
         DrawSphereWires(point(terminal), marker_scale * 0.025F, 8, 8, amber);
         const auto apparent = apparent_position(*echo);
         DrawLine3D(point(echo->path.front().position_m), point(apparent), Color{110, 72, 132, 255});
@@ -432,9 +455,8 @@ void draw_world3d(const Model &model, RenderTexture2D target, Font font) {
     const Color colors[]{RED, GREEN, BLUE};
     const char *names[]{"+X", "+Y", "+Z"};
     for (unsigned index = 0; index < 3; ++index) {
-        const auto endpoint = point(model.config.pose.position_m +
-                                    model.sonar_to_pool_direction(axes[index]) * extent * 0.2);
-        const auto base = GetWorldToScreenEx(point(model.config.pose.position_m), camera,
+        const auto endpoint = point(tx + pose_direction(ray_config.pose, axes[index]) * extent * 0.2);
+        const auto base = GetWorldToScreenEx(point(tx), camera,
                                              target.texture.width, target.texture.height);
         const auto projected =
             GetWorldToScreenEx(endpoint, camera, target.texture.width, target.texture.height);
@@ -451,15 +473,17 @@ void draw_world3d(const Model &model, RenderTexture2D target, Font font) {
     EndTextureMode();
 }
 
-void draw_world2d(Model &model, Font font, Rectangle world_area) {
+void draw_world2d(Model &model, Font font, Rectangle world_area, bool input_blocked) {
+    const auto ray_config = model.ray_config();
+    const auto tx = ray_config.pose.position_m;
     const bool side = model.projection == Projection::Side;
     const auto &pool = model.config.pool;
     const bool aligned = model.sonar_aligned && !side;
-    const auto basis_x = model.sonar_to_pool_direction({1, 0, 0});
-    const auto basis_y = model.sonar_to_pool_direction({0, 1, 0});
+    const auto basis_x = pose_direction(ray_config.pose, {1, 0, 0});
+    const auto basis_y = pose_direction(ray_config.pose, {0, 1, 0});
     const auto coordinates = [&](sonar::Vec3 value) {
         if (aligned) {
-            const auto delta = value - model.config.pose.position_m;
+            const auto delta = value - tx;
             const sonar::Vec3 local{sonar::dot(delta, basis_x), sonar::dot(delta, basis_y), 0};
             return Vector2{static_cast<float>(-local.y), static_cast<float>(local.x)};
         }
@@ -483,12 +507,6 @@ void draw_world2d(Model &model, Font font, Rectangle world_area) {
         ymax = span(basis_x);
         xmin = -xmax;
         ymin = -ymax;
-    } else if (const auto *echo = model.echo(); echo && !model.move_sonar_mode && !model.wavefront_mode) {
-        const auto apparent = coordinates(apparent_position(*echo));
-        xmin = std::min(xmin, static_cast<double>(apparent.x));
-        xmax = std::max(xmax, static_cast<double>(apparent.x));
-        ymin = std::min(ymin, static_cast<double>(apparent.y));
-        ymax = std::max(ymax, static_cast<double>(apparent.y));
     }
     const float scale = std::min((world_area.width - 50) / static_cast<float>(xmax - xmin),
                                  (world_area.height - 50) / static_cast<float>(ymax - ymin));
@@ -501,19 +519,64 @@ void draw_world2d(Model &model, Font font, Rectangle world_area) {
         return Vector2{left + (value2d.x - static_cast<float>(xmin)) * scale,
                        bottom - (value2d.y - static_cast<float>(ymin)) * scale};
     };
+    const auto layout = model.config.varied_obstacles;
+    const auto *course = sonar::is_robosub(layout) ? &sonar::robosub_course(layout) : nullptr;
+    const bool map = course && !side && !aligned;
+    if (map) {
+        const bool finals = layout == sonar::robosub_2026_finals;
+        const float top = project({0, pool.width_m, 0}).y;
+        const auto divider = [&](double x) {
+            const float sx = project({x, 0, 0}).x;
+            DrawLineEx({sx, top}, {sx, bottom}, 1.6F, Color{211, 91, 101, 220});
+        };
+        if (!finals) divider(12.5);
+        divider(25);
+        divider(38.8);
+        const auto zone = [&](const char *name, double x, float y) {
+            const auto width = MeasureTextEx(font, name, 16, 0.5F).x;
+            label(font, name, project({x, 0, 0}).x - width / 2, y, 16, text);
+        };
+        if (finals) {
+            zone("A + B1 + B2", 12.5, top + 4);
+        } else {
+            zone("A", 7.5, top + 4);
+            zone("B1", 18.75, top + 4);
+            zone("B2", 18.75, bottom - 21);
+            for (double x = 12.5; x < 38.8; x += 0.8) {
+                DrawLineEx(project({x, 11.2, 0}), project({std::min(x + 0.46, 38.8), 11.2, 0}),
+                           1.5F, amber);
+            }
+        }
+        zone("C1", 31.9, top + 4);
+        zone("C2", 31.9, bottom - 21);
+        zone("D", 44.4, top + 4);
+    }
+    bool hull_hovered = false;
     if (model.config.obstacle_count || model.config.pool_fixture || model.config.auv_body) {
-        const auto boxes = sonar::scene_boxes(model.config);
+        const auto boxes = sonar::scene_boxes(ray_config);
         for (std::size_t index = 0; index < boxes.size(); ++index) {
             const bool fixture = index >= model.config.obstacle_count;
             const auto &box = boxes[index];
             const auto midpoint = (box.min_m + box.max_m) * 0.5;
+            if (model.move_sonar_mode && sonar::is_hull(model.config, static_cast<unsigned>(index + 1))) {
+                const auto mouse = GetMousePosition();
+                hull_hovered |= sonar::obstacle_footprint_gap_m(box, (mouse.x - left) / scale + xmin,
+                                                              (bottom - mouse.y) / scale + ymin) <= 3 / scale;
+            }
             const auto center = project(midpoint);
             const bool target = model.route_pattern == RoutePattern::ObjectOrbit &&
                                 model.orbit_object == index + 1;
-            const bool show_id = !fixture && (!model.wavefront_mode || target ||
-                                  CheckCollisionPointCircle(GetMousePosition(), center, 10));
-            const auto wire = sonar::is_hull(model.config, static_cast<unsigned>(index+1)) ? WHITE : fixture ? cyan :
-                target ? amber : ghost;
+            const bool show_id = !fixture && (target || (!course && (!model.wavefront_mode ||
+                                  CheckCollisionPointCircle(GetMousePosition(), center, 10))));
+            const auto wire = sonar::is_hull(model.config, static_cast<unsigned>(index+1)) ? WHITE :
+                fixture ? cyan : target ? amber : course ? course_color(course->parts[index]) : ghost;
+            if (course && !fixture && !side && box.shape == sonar::ObstacleShape::Cylinder) {
+                const auto kind = course->parts[index];
+                if (kind == sonar::CoursePart::SlalomWhite || kind == sonar::CoursePart::SlalomRed ||
+                    kind == sonar::CoursePart::Pinger) {
+                    DrawCircleV(center, std::clamp(scale * 0.18F, 1.5F, 3.5F), wire);
+                }
+            }
             if (box.shape == sonar::ObstacleShape::Prism) {
                 const sonar::Vec3 up{0, 0, box.max_m.z - box.min_m.z};
                 for (std::size_t i = 0; i < box.rim.size(); ++i) {
@@ -586,6 +649,26 @@ void draw_world2d(Model &model, Font font, Rectangle world_area) {
             DrawLineEx(project(a.estimated), project(b.estimated), 2, amber);
         }
     }
+    const auto &mission = model.mission;
+    if (!side && mission.layout == model.config.varied_obstacles && !mission.zones.empty() &&
+        (mission.active() || model.transport_tab == TransportTab::Mission)) {
+        const auto on_map = [&](PointXY xy) { return project({xy[0], xy[1], tx.z}); };
+        for (std::size_t i = 1; i < mission.trail.size(); ++i)
+            DrawLineEx(on_map(mission.trail[i-1]), on_map(mission.trail[i]), 2, cyan);
+        if (mission.active() && mission.task < mission.zones.size()) {
+            const auto &zone = mission.zones[mission.task];
+            const auto centre = on_map(zone.prior);
+            DrawCircleLinesV(centre, static_cast<float>(zone.stand_off_m)*scale, amber);
+            auto previous = on_map(mission.position);
+            for (auto i = mission.next; i < mission.path.size(); ++i) {
+                const auto p = on_map(mission.path[i]);
+                DrawLineEx(previous,p,2,amber);
+                previous = p;
+            }
+        }
+        for (const auto &result : mission.results)
+            if (result.candidate) DrawCircleLinesV(on_map(*result.candidate), 6, green);
+    }
     for (unsigned index = 0; index < 8; ++index) {
         for (unsigned axis = 0; axis < 3; ++axis) {
             const unsigned neighbor = index ^ (1U << axis);
@@ -595,37 +678,45 @@ void draw_world2d(Model &model, Font font, Rectangle world_area) {
             }
         }
     }
-    label(font,
-          aligned ? "SONAR frame / +X up, +Y left"
-          : side  ? "POOL frame / X right, Z up"
-                  : "POOL frame / X right, Y up",
-          world_area.x + 14, world_area.y + 12, 16, muted);
-    const Vector2 axis_origin{world_area.x + 85, world_area.y + 85};
-    const Vector2 axis_x{axis_origin.x + (aligned ? 0 : 40), axis_origin.y - (aligned ? 40 : 0)};
-    const Vector2 axis_y{axis_origin.x - (aligned ? 40 : 0), axis_origin.y - (aligned ? 0 : 40)};
-    arrow2d(axis_origin, axis_x, RED);
-    arrow2d(axis_origin, axis_y, side ? BLUE : GREEN);
-    label(font, "+X", axis_x.x + 4, axis_x.y - 18, 16, RED);
-    label(font, side ? "+Z" : "+Y", axis_y.x - 24, axis_y.y - 18, 16, side ? BLUE : GREEN);
+    if (map) {
+        using Part = sonar::CoursePart;
+        constexpr std::array names{"Gate", "Path", "Slalom", "Recon", "Deploy", "Restore", "Pinger"};
+        constexpr std::array parts{Part::Gate, Part::Path, Part::SlalomRed, Part::Recon, Part::Deploy,
+                                   Part::Restore, Part::Pinger};
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            const float x = world_area.x + 9 + static_cast<float>(i) * (world_area.width - 12) / names.size();
+            label(font, names[i], x, world_area.y + world_area.height - 20, 14, course_color(parts[i]));
+        }
+    } else {
+        label(font,
+              aligned ? "SONAR frame / +X up, +Y left"
+              : side  ? "POOL frame / X right, Z up"
+                      : "POOL frame / X right, Y up",
+              world_area.x + 14, world_area.y + 12, 16, muted);
+        const Vector2 axis_origin{world_area.x + 85, world_area.y + 85};
+        const Vector2 axis_x{axis_origin.x + (aligned ? 0 : 40), axis_origin.y - (aligned ? 40 : 0)};
+        const Vector2 axis_y{axis_origin.x - (aligned ? 40 : 0), axis_origin.y - (aligned ? 0 : 40)};
+        arrow2d(axis_origin, axis_x, RED);
+        arrow2d(axis_origin, axis_y, side ? BLUE : GREEN);
+        label(font, "+X", axis_x.x + 4, axis_x.y - 18, 16, RED);
+        label(font, side ? "+Z" : "+Y", axis_y.x - 24, axis_y.y - 18, 16, side ? BLUE : GREEN);
+    }
     if (model.show_particle_markers) {
         for (const auto &particle : model.particles) {
             DrawPixelV(project(particle), Color{66, 106, 80, 255});
         }
     }
-    if (!model.wavefront_mode && model.all_returns) {
+    if (!model.move_sonar_mode && !model.wavefront_mode && model.all_returns) {
         for (std::size_t route = 0; route < model.ping.echoes.size(); ++route) {
             const auto &arrival = model.ping.echoes[route];
-            if (!model.received_route(arrival)) {
+            if (route == model.selected || !model.received_route(arrival)) {
                 continue;
             }
             for (std::size_t vertex = 1; vertex < arrival.path.size(); ++vertex) {
                 const bool returning = vertex > arrival.return_start_vertex;
-                const Color color = route == model.selected ? (returning ? amber : cyan)
-                                    : returning             ? Color{155, 109, 48, 170}
-                                                            : Color{40, 105, 116, 150};
-                arrow2d(project(arrival.path[vertex - 1].position_m),
-                        project(arrival.path[vertex].position_m), color,
-                        route == model.selected ? 2.5F : 1);
+                const Color color = returning ? Color{155, 109, 48, 130} : Color{40, 105, 116, 110};
+                DrawLineV(project(arrival.path[vertex - 1].position_m),
+                          project(arrival.path[vertex].position_m), color);
             }
             if (model.playback_time_s() < arrival.travel_time_s) {
                 const double fraction = model.route_fraction(arrival);
@@ -637,11 +728,10 @@ void draw_world2d(Model &model, Font font, Rectangle world_area) {
         }
     }
     if (const auto *echo = model.echo();
-        echo && !model.wavefront_mode && (!model.all_returns || model.received_route(*echo))) {
+        echo && !model.move_sonar_mode && !model.wavefront_mode && (!model.all_returns || model.received_route(*echo))) {
         for (std::size_t index = 1; index < echo->path.size(); ++index) {
-            DrawLineEx(project(echo->path[index - 1].position_m),
-                       project(echo->path[index].position_m), 3,
-                       index > echo->return_start_vertex ? amber : cyan);
+            arrow2d(project(echo->path[index - 1].position_m),
+                    project(echo->path[index].position_m), index > echo->return_start_vertex ? amber : cyan, 2.5F);
             DrawCircleV(project(echo->path[index].position_m), 4, amber);
         }
         DrawLineEx(project(echo->path.front().position_m), project(apparent_position(*echo)), 1,
@@ -652,9 +742,9 @@ void draw_world2d(Model &model, Font font, Rectangle world_area) {
                         model.route_fraction(*echo) <= return_fraction(*echo) ? cyan : amber,
                         route_transport_energy(model.config, *echo, model.route_fraction(*echo)),
                         model.transport_fade));
-        DrawCircleLinesV(project(echo->path[echo->outward_hits].position_m), 8, amber);
+        DrawCircleLinesV(project(echo->path[echo->return_start_vertex].position_m), 8, amber);
     }
-    if (model.wavefront_mode) {
+    if (model.wavefront_mode && !model.move_sonar_mode) {
         draw_fronts(model, 1.0 / scale,
             [&](auto a, auto b, Color color) { DrawLineV(project(a), project(b), color); },
             [&](auto p, Color color) { DrawCircleV(project(p), 1.25F, color); },
@@ -663,42 +753,31 @@ void draw_world2d(Model &model, Font font, Rectangle world_area) {
     if (model.move_sonar_mode && !side && !aligned) {
         const Vector2 mouse = GetMousePosition();
         const Vector2 handle = project(model.config.pose.position_m);
-        const bool hovered = CheckCollisionPointCircle(mouse, handle, 16);
-        if (model.position_dragging || hovered) {
-            SetMouseCursor(MOUSE_CURSOR_POINTING_HAND);
-        }
-        const bool overlays = model.help_open || model.settings_open || model.details_open ||
-                              model.display_open || model.test_open;
-        if (!overlays && hovered && CheckCollisionPointRec(mouse, world_area) &&
-            IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        const bool hovered = !input_blocked && CheckCollisionPointRec(mouse, world_area) &&
+                             (hull_hovered || CheckCollisionPointCircle(mouse, handle, 16));
+        hand_cursor_requested |= model.position_dragging || hovered;
+        const sonar::Vec3 pointer{(mouse.x - left) / scale + xmin, (bottom - mouse.y) / scale + ymin, tx.z};
+        if (hovered && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
             model.position_dragging = true;
-            model.position_preview = model.config.pose.position_m;
+            model.drag_offset = tx - pointer;
             model.set_scan_playing(false);
         }
-        if (model.position_dragging && !overlays) {
-            const double margin = model.config.settings.receiver_radius_m + 0.001;
-            if (pool.length_m > 2 * margin && pool.width_m > 2 * margin) {
-                model.position_preview.x =
-                    std::clamp(static_cast<double>((mouse.x - left) / scale) + xmin, margin,
-                               pool.length_m - margin);
-                model.position_preview.y =
-                    std::clamp(static_cast<double>((bottom - mouse.y) / scale) + ymin, margin,
-                               pool.width_m - margin);
-            }
-            arrow2d(handle, project(model.position_preview), cyan);
-            DrawCircleLinesV(project(model.position_preview), 13, cyan);
-            label(font, "Release to recalculate scan", world_area.x + 12,
-                  world_area.y + world_area.height - 24, 18, cyan);
+        if (model.position_dragging) {
+            const bool valid = model.preview_move(pointer + model.drag_offset);
+            const auto color = valid ? cyan : RED;
+            arrow2d(handle, project(model.position_preview), color);
+            DrawCircleLinesV(project(model.position_preview), 13, color);
+            label(font, valid ? "Release to recalculate scan" : "Blocked by object or pool boundary",
+                  world_area.x + 12, world_area.y + world_area.height - 24, 18, color);
             if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
                 model.position_dragging = false;
-                model.move_stationary(model.position_preview);
+                if (!input_blocked) model.move_stationary(model.position_preview);
             }
         }
         DrawCircleLinesV(handle, 13, cyan);
     }
-    DrawCircleV(project(model.config.pose.position_m), 6, cyan);
-    label(font, "TX / RX", project(model.config.pose.position_m).x + 10,
-          project(model.config.pose.position_m).y + 8, 18, cyan);
+    DrawCircleV(project(tx), 6, cyan);
+    label(font, "TX / RX", project(tx).x + 10, project(tx).y + 8, 18, cyan);
 }
 
 void inspector(Model &model, Vector2 mouse, Font font) {
@@ -1008,33 +1087,53 @@ void configuration(Model &model, Vector2 mouse, Font font) {
                 998, 700, 390, 17, muted);
     } else if (model.settings_tab == SettingsTab::Pool) {
         auto &draft = model.draft;
-        const auto count = draft.obstacle_count;
-        label(font, "Objects", 998, 508, 16, muted);
-        if (button(font, "-", {1058, 503, 28, 25}, mouse) && count > 0) {
-            --draft.obstacle_count;
-            draft.moving_obstacle_count =
-                std::min(draft.moving_obstacle_count, draft.obstacle_count);
-        }
-        label(font, std::to_string(draft.obstacle_count), 1094, 508, 16);
-        if (button(font, "+", {1124, 503, 28, 25}, mouse) && count < sonar::max_obstacles) {
-            ++draft.obstacle_count;
-        }
-        label(font, "Moving", 1181, 508, 16, muted);
-        if (button(font, "-", {1254, 503, 28, 25}, mouse) && draft.moving_obstacle_count > 0) {
-            --draft.moving_obstacle_count;
-        }
-        label(font, std::to_string(draft.moving_obstacle_count), 1290, 508, 16);
-        if (button(font, "+", {1320, 503, 28, 25}, mouse) &&
-            draft.moving_obstacle_count < draft.obstacle_count) {
-            ++draft.moving_obstacle_count;
+        const bool course = sonar::is_robosub(draft.varied_obstacles);
+        if (course) {
+            label(font, "Woollett  |  " + std::to_string(draft.obstacle_count) + " fixed parts",
+                  998, 507, 17, cyan);
+        } else {
+            const auto count = draft.obstacle_count;
+            label(font, "Objects", 998, 508, 16, muted);
+            if (button(font, "-", {1058, 503, 28, 25}, mouse) && count > 0) {
+                --draft.obstacle_count;
+                draft.moving_obstacle_count =
+                    std::min(draft.moving_obstacle_count, draft.obstacle_count);
+            }
+            label(font, std::to_string(draft.obstacle_count), 1094, 508, 16);
+            if (button(font, "+", {1124, 503, 28, 25}, mouse) && count < sonar::max_obstacles) {
+                ++draft.obstacle_count;
+            }
+            label(font, "Moving", 1181, 508, 16, muted);
+            if (button(font, "-", {1254, 503, 28, 25}, mouse) && draft.moving_obstacle_count > 0) {
+                --draft.moving_obstacle_count;
+            }
+            label(font, std::to_string(draft.moving_obstacle_count), 1290, 508, 16);
+            if (button(font, "+", {1320, 503, 28, 25}, mouse) &&
+                draft.moving_obstacle_count < draft.obstacle_count) {
+                ++draft.moving_obstacle_count;
+            }
         }
         constexpr std::array layouts{"Layout: fixed boxes", "Layout: classic mix",
-                                     "Layout: mixed materials", "Layout: irregular mix"};
-        if (button(font, layouts[draft.varied_obstacles],
-                   {998, 533, 193, 25}, mouse, draft.varied_obstacles != 0)) {
-            draft.varied_obstacles = (draft.varied_obstacles + 1) % layouts.size();
+                                     "Layout: mixed materials", "Layout: irregular mix",
+                                     "RoboSub: practice", "RoboSub: finals"};
+        if (button(font, layouts[draft.varied_obstacles], {998, 533, 193, 25}, mouse,
+                   draft.varied_obstacles != 0)) {
+            const unsigned next = (draft.varied_obstacles + 1) % layouts.size();
+            if (sonar::is_robosub(next)) {
+                sonar::select_robosub_course(draft, next);
+            } else {
+                if (course) draft.obstacle_count = 0;
+                draft.varied_obstacles = next;
+            }
         }
-        if (draft.varied_obstacles &&
+        if (sonar::is_robosub(draft.varied_obstacles)) {
+            const bool finals = draft.varied_obstacles == sonar::robosub_2026_finals;
+            if (button(font, finals ? "Switch to practice" : "Switch to finals",
+                       {1203, 533, 189, 25}, mouse)) {
+                sonar::select_robosub_course(draft, finals ? sonar::robosub_2026_layout
+                                                          : sonar::robosub_2026_finals);
+            }
+        } else if (draft.varied_obstacles &&
             button(font, ("Next seed (" + std::to_string(draft.obstacle_seed) + ")").c_str(),
                    {1203, 533, 189, 25}, mouse)) {
             ++draft.obstacle_seed;
@@ -1052,8 +1151,14 @@ void configuration(Model &model, Vector2 mouse, Font font) {
                        {"Sonar z (above floor)", &model.draft.pose.position_m.z, 0.25},
                        {"Receive range", &model.draft.settings.max_range_m, 1.0}};
         float y = 562;
-        for (auto &field : fields) {
+        for (std::size_t i = 0; i < std::size(fields); ++i) {
+            auto &field = fields[i];
             label(font, field.name, 998, y + 5, 17, muted);
+            if (sonar::is_robosub(draft.varied_obstacles) && i < 3) {
+                label(font, number(*field.value), 1276, y + 5, 17, muted);
+                y += 26;
+                continue;
+            }
             if (button(font, "-", {1238, y, 30, 26}, mouse)) {
                 *field.value -= field.step;
             }
@@ -1153,7 +1258,12 @@ void configuration(Model &model, Vector2 mouse, Font font) {
         }
     }
     if (button(font, "Apply draft", {998, 807, 180, 36}, mouse)) {
-        model.apply(model.draft, model.ping.angle_grad);
+        const bool course_changed = sonar::is_robosub(model.draft.varied_obstacles) &&
+                                    model.draft.varied_obstacles != model.config.varied_obstacles;
+        if (model.apply(model.draft, model.ping.angle_grad) && course_changed) {
+            model.projection = Projection::Top;
+            model.sonar_aligned = false;
+        }
     }
     if (button(font, "Reload config", {1192, 807, 200, 36}, mouse)) {
         model.reload();
@@ -1246,8 +1356,11 @@ void sonar_panel(Model &model, const SonarTexture &image, int radius_pixels, Vec
         return Rectangle{x0 + static_cast<float>(index) * step, y0 + static_cast<float>(line) * row,
                          step - 6 * s, h};
     };
-    const std::string filter_label = image.noise_filter == NoiseFilter::Off ? "" :
-        (image.noise_filter == NoiseFilter::Light ? "  |  Light filter" : "  |  Strong filter");
+    std::string filter_label;
+    if (image.noise_filter != NoiseFilter::Off)
+        filter_label += image.noise_filter == NoiseFilter::Light ? " | Light" : " | Strong";
+    if (image.near_filter) filter_label += " | Near";
+    if (image.mute_hull) filter_label += " | Hull muted";
     draw_sonar_image(model, image, radius_pixels, sonar_image_area);
     if (model.show_legend) {
         const auto colors = palette_stops(model.palette);
@@ -1420,7 +1533,8 @@ void sonar_panel(Model &model, const SonarTexture &image, int radius_pixels, Vec
                 DrawCircleLinesV(point, 5, marker);
                 const bool hovered = CheckCollisionPointCircle(mouse, point, 12);
                 if (hovered || visible_tracks <= 6) {
-                    const auto score = (fresh ? "" : "~") + number(100 * track.confidence, 0) + "%";
+                    const auto score = track.unobserved_updates ? std::string("Last seen") :
+                        (fresh ? "" : "~") + number(100 * track.confidence, 0) + "%";
                     label(font, score, std::min(point.x + 7, x0 + width - 66), point.y - 7, 14, marker);
                 }
             }
@@ -1682,15 +1796,24 @@ void draw_coordinates(const Model &model, Font font, Box area) {
                          "   Max " + (totals.matched ? error_distance(totals.worst_m) : "--");
     label(font, summary, object_x, y, 18, cyan);
     const float column_width = (area.width - split) / 6;
-    const float row_height = std::min(25.0F, area.height / 6);
-    for (std::size_t i = 0; i < objects.matches.size(); ++i) {
+    const auto &fix = model.precise_fix;
+    const float row_height = std::min(25.0F, area.height / (fix ? 7 : 6));
+    if (fix) {
+        const auto &nearest = fix->nearest_box;
+        const auto accuracy = nearest ? "Nearest #" + std::to_string(nearest->box_id) +
+                                            " centre error " + error_distance(nearest->center_error_m)
+                                      : "No simulated object";
+        label(font, "Precision scan | " + accuracy + " | Spread " + error_distance(fix->spread_m),
+              object_x, y + row_height, 18, cyan);
+    }
+    for (std::size_t i = 0; i < std::min<std::size_t>(30, objects.matches.size()); ++i) {
         const auto &match = objects.matches[i];
         const auto value = "#" + std::to_string(match.box_id) + "  " + error_distance(match.error_m);
         const float size = std::min(18.0F, (column_width - 6) * 18 /
                                               MeasureTextEx(font, value.c_str(), 18, 0.5F).x);
         DrawTextEx(font, value.c_str(),
                    {object_x + static_cast<float>(i % 6) * column_width,
-                    y + static_cast<float>(1 + i / 6) * row_height}, size, 0.5F, green);
+                    y + static_cast<float>((fix ? 2 : 1) + i / 6) * row_height}, size, 0.5F, green);
     }
 }
 
@@ -1751,12 +1874,15 @@ void update_sonar_texture(const Model &model, SonarTexture &image, SonarImageMod
     const bool stacked = combined_raw && model.object_stack.has_value();
     const bool history = mode == SonarImageMode::CorrectedSweep && model.show_history &&
                          model.sweep && !model.history.empty();
-    const auto filter = (combined_raw || !display) ? model.noise_filter : NoiseFilter::Off;
+    const bool mixed = combined_raw || !display;
+    const auto filter = mixed ? model.noise_filter : NoiseFilter::Off;
+    const bool near_filter = mixed && model.near_filter;
+    const bool mute_hull = mixed && model.mute_hull && model.config.auv_body;
     if (image.texture.id && image.revision == model.scan_revision &&
         image.mode == mode && image.channel == channel && image.estimated_pool == estimated &&
         (!(estimated || stacked) || image.estimate_revision == model.estimate_revision) &&
         image.inverted == inverted && image.stacked == stacked && image.noise_filter == filter &&
-        image.history == history &&
+        image.history == history && image.near_filter == near_filter && image.mute_hull == mute_hull &&
         image.gain_db == model.gain_db && image.dynamic_range_db == model.dynamic_range_db) {
         return;
     }
@@ -1775,6 +1901,8 @@ void update_sonar_texture(const Model &model, SonarTexture &image, SonarImageMod
         (estimated && model.estimate.status != PoolInferenceStatus::Insufficient));
     const double bin_width = model.config.settings.max_range_m / static_cast<double>(bin_count);
     image.sources.assign(correct ? image.levels.size() : 0, -1);
+    const auto background_profile = near_filter ? near_background(stacked ? *model.object_stack : model.scan,
+                                                                 mute_hull) : std::vector<double>{};
     for (unsigned heading = 0; heading < model.scan.size(); ++heading) {
         const auto *past = history && model.scan[heading].empty() ? &model.history[heading] : nullptr;
         const auto pose = past ? past->pose : correct ? model.sweep->poses[heading] : HeadingPose{};
@@ -1784,8 +1912,9 @@ void update_sonar_texture(const Model &model, SonarTexture &image, SonarImageMod
         const double cutoff = display_noise_cutoff(profile, filter);
         const double fade = past ? 0.75 - 0.07 * past->age : 1;
         for (std::size_t bin = 0; bin < profile.size(); ++bin) {
-            const double energy = display && !stacked ? model.image_energy(heading, bin)
-                                                     : profile[bin].combined_intensity();
+            double energy = mixed ? profile[bin].combined_intensity() : model.image_energy(heading, bin);
+            if (mute_hull) energy -= profile[bin].hull_intensity;
+            if (bin < background_profile.size()) energy -= background_profile[bin];
             auto level = static_cast<unsigned char>(255 * fade * model.display_level(energy - cutoff));
             if (inverted && model.scan[heading][bin].center_range_m >= sonar::minimum_range_m) {
                 level = static_cast<unsigned char>(255 - level);
@@ -1834,6 +1963,8 @@ void update_sonar_texture(const Model &model, SonarTexture &image, SonarImageMod
     image.history = history;
     image.inverted = inverted;
     image.noise_filter = filter;
+    image.near_filter = near_filter;
+    image.mute_hull = mute_hull;
     image.gain_db = model.gain_db;
     image.dynamic_range_db = model.dynamic_range_db;
 }
@@ -1875,7 +2006,7 @@ static void inspect_pixel(const Model &model, const SonarTexture &image, Box are
     const auto db = energy > 0 && model.scan_reference > 0
         ? number(10 * std::log10(energy / model.scan_reference), 1) + " dB" : "no return";
     label(font, (past ? "Age " + std::to_string(past->age) + " scans   " :
-                 image.stacked ? "Median  " : "Signal  ") + db, tx+9, ty+56, 18, past ? amber : muted);
+                 image.stacked ? "Median  " : "Raw  ") + db, tx+9, ty+56, 18, past ? amber : muted);
 }
 
 void update_camera_input(Model &model, const Layout &layout, CameraInput &input, Vector2 mouse) {
@@ -1929,7 +2060,7 @@ void draw_interface(Model &model, RenderTexture2D world, const SonarTexture &son
                     const SonarTexture *raw_comparison, Vector2 mouse,
                     Font font, const Layout &layout) {
     ClearBackground(background);
-    if (!model.camera_dragging) SetMouseCursor(MOUSE_CURSOR_DEFAULT);
+    hand_cursor_requested = false;
     const float s = layout.scale;
     const auto box = [](Box b) { return Rectangle{b.x, b.y, b.width, b.height}; };
     const auto text_at = [&](const std::string &value, float x, float y, int size = 18,
@@ -1947,8 +2078,11 @@ void draw_interface(Model &model, RenderTexture2D world, const SonarTexture &son
     DrawCircleSector(mark, 16 * s, -80, -35, 16, Fade(cyan, 0.55F));
     DrawCircleV(mark, 2 * s, cyan);
     text_at("Ping360", layout.header.x + 52 * s, layout.header.y + 2 * s, 30);
-    text_at(number(model.config.pool.length_m, 1) + " x " + number(model.config.pool.width_m, 1) +
-                " m   /   " + std::to_string(model.config.obstacle_count) + " objects",
+    const auto layout_name = model.config.varied_obstacles == sonar::robosub_2026_layout ? "RoboSub 2026  /  Practice & semis" :
+                             model.config.varied_obstacles == sonar::robosub_2026_finals ? "RoboSub 2026  /  Finals" :
+                             number(model.config.pool.length_m, 1) + " x " + number(model.config.pool.width_m, 1) +
+                                 " m   /   " + std::to_string(model.config.obstacle_count) + " objects";
+    text_at(layout_name,
             layout.header.x + 200 * s, layout.header.y + 9 * s, 18, muted);
     float header_x = layout.header.x + layout.header.width - 568 * s;
     if (button(font, "Profile", {header_x, layout.header.y, 85 * s, h}, active_mouse,
@@ -1996,6 +2130,7 @@ void draw_interface(Model &model, RenderTexture2D world, const SonarTexture &son
             if (model.settings_open) model.help_topic = topics[static_cast<unsigned>(model.settings_tab)];
             else if (model.display_open) model.help_topic = "Display";
             else if (model.details_open) model.help_topic = "Rays and waves";
+            else if (!model.test_open && model.transport_tab == TransportTab::Mission) model.help_topic = "Mission";
             else if (model.test_open || model.transport_tab == TransportTab::Coords)
                 model.help_topic = "Coords and Test";
             else if (model.transport_tab == TransportTab::Settings) model.help_topic = "Play and timing";
@@ -2004,7 +2139,7 @@ void draw_interface(Model &model, RenderTexture2D world, const SonarTexture &son
         }
     }
     const bool drawer = model.settings_open || model.details_open || model.display_open || model.test_open;
-    if (drawer || model.help_open) {
+    if (model.help_open || !IsWindowFocused()) {
         model.position_dragging = false;
     }
     const bool over_drawer =
@@ -2050,12 +2185,13 @@ void draw_interface(Model &model, RenderTexture2D world, const SonarTexture &son
             model.move_sonar_mode = !model.move_sonar_mode;
             model.position_dragging = false;
             if (model.move_sonar_mode) {
+                model.settings_open = model.details_open = model.display_open = model.test_open = false;
                 model.set_route_playing(false);
                 model.projection = Projection::Top;
                 model.sonar_aligned = false;
                 model.set_scan_playing(false);
                 model.status =
-                    "Drag TX / RX in the pool top view; release to recalculate the stationary scan.";
+                    "Drag the hull or TX / RX in Top view. Release to recalculate.";
             }
         }
         float x = ray.x + ray.width - 245 * s;
@@ -2086,6 +2222,13 @@ void draw_interface(Model &model, RenderTexture2D world, const SonarTexture &son
             model.wavefront_mode = true;
             model.restart_playback();
         }
+        if (!model.wavefront_mode && model.sweep && !model.move_sonar_mode) {
+            const auto age = -model.sweep->poses[model.ping.angle_grad].time_s;
+            const std::string caption = model.live_ping_preview ? "Live ping | preview only" :
+                model.ping.profile.empty() ? "Outside captured sector" :
+                age > 0 ? "Captured " + number(age, 2) + " s earlier" : "Latest captured ping";
+            text_at(caption, ray.x + 238 * s, ray.y + h + 15 * s, 16, muted);
+        }
         if (model.wavefront_mode &&
             button(font, model.show_diffuse ? "Hide diffuse samples" : "Show diffuse samples",
                    {ray.x + 236 * s, ray.y + h + 11 * s, 200 * s, h}, content_mouse,
@@ -2101,12 +2244,12 @@ void draw_interface(Model &model, RenderTexture2D world, const SonarTexture &son
                             -static_cast<float>(world.texture.height)},
                            box(area), {0, 0}, 0, WHITE);
         } else {
-            draw_world2d(model, font, box(area));
+            draw_world2d(model, font, box(area), over_drawer || model.help_open || !IsWindowFocused());
         }
         EndScissorMode();
         const float legend_y = ray.y + ray.height - 27 * s;
         if (model.move_sonar_mode || (!model.wavefront_mode && model.received_count() == 0)) {
-            text_at(model.move_sonar_mode ? "Drag TX / RX and release to update the scan"
+            text_at(model.move_sonar_mode ? "Drag the hull or TX / RX to move"
                     : model.channel == Channel::Volume && model.config.settings.water_backscatter_per_m > 0
                         ? "Water backscatter is visible in the profile"
                         : "No returns. Try Wavefront or another angle.",
@@ -2163,9 +2306,9 @@ void draw_interface(Model &model, RenderTexture2D world, const SonarTexture &son
     scan_panel(layout.image_panel, sonar_image, true);
     const auto t = layout.transport;
     DrawRectangleRec(box(t), panel);
-    constexpr std::array tabs{TransportTab::Play, TransportTab::Settings, TransportTab::Coords};
-    constexpr std::array tab_names{"Play", "Playback settings", "Coords"};
-    constexpr std::array widths{84.0F, 176.0F, 98.0F};
+    constexpr std::array tabs{TransportTab::Play, TransportTab::Settings, TransportTab::Coords, TransportTab::Mission};
+    constexpr std::array tab_names{"Play", "Playback settings", "Coords", "Mission"};
+    constexpr std::array widths{84.0F, 176.0F, 98.0F, 100.0F};
     float tab_x = t.x + 10;
     for (std::size_t i = 0; i < tabs.size(); ++i) {
         if (button(font, tab_names[i], {tab_x, t.y + 5, widths[i] * s, h}, content_mouse,
@@ -2186,6 +2329,82 @@ void draw_interface(Model &model, RenderTexture2D world, const SonarTexture &son
               tab_x + 28 * s, t.y + 5 + (h - 18) / 2, 16, model.route_calibrating ? amber : muted);
         draw_play_controls(model, font, controls, s, h, content_mouse);
         break;
+    case TransportTab::Mission: {
+        auto &m = model.mission;
+        const bool ready = sonar::is_robosub(model.config.varied_obstacles);
+        const auto action = [&](const std::string &caption, float width, bool active = false) {
+            const bool click = button(font, caption.c_str(), {tab_x, t.y+5, width*s, h}, content_mouse, active);
+            tab_x += (width+8)*s;
+            return click;
+        };
+        if (!ready) {
+            const bool practice = action("Load practice A", 170);
+            if (practice || action("Load finals", 150)) {
+                auto cfg = model.config;
+                sonar::select_robosub_course(cfg, practice ? sonar::robosub_2026_layout : sonar::robosub_2026_finals);
+                cfg.settings.max_range_m = 50;
+                cfg.settings.range_samples = 1200;
+                cfg.settings.return_model = sonar::ReturnModel::ReceiverPaths;
+                cfg.settings.surface_model = sonar::SurfaceModel::Roughness;
+                cfg.settings.water_backscatter_per_m = 1e-8;
+                if (model.apply(cfg,0)) model.projection = Projection::Top;
+            }
+            label(font, "Sonar mission   /   Choose a RoboSub course", controls.x, controls.y+12, 20, cyan);
+            label(font, "Calibrate, approach each task zone, stop and search with 400 pings.",
+                  controls.x, controls.y + 48, 17, muted);
+            break;
+        }
+        if (action(m.active() ? (m.paused ? "Resume" : "Pause") : "Start mission", 132, m.active())) {
+            if (m.active()) m.paused = !m.paused;
+            else model.start_mission();
+        }
+        if (action("Stop", 70)) model.stop_mission();
+        if (action(number(m.speed_limit,2)+" m/s", 112))
+            m.speed_limit = m.speed_limit < 0.3 ? 0.35 : m.speed_limit < 0.4 ? 0.5 : m.speed_limit < 0.6 ? 0.75 : 0.2;
+        if (action("Sim "+std::to_string(model.simulation_speed)+"x", 92, model.simulation_speed>1))
+            model.simulation_speed = model.simulation_speed < 16 ? 2*model.simulation_speed : 1;
+        if (action("Motion bias", 126, model.route_motion_bias)) model.route_motion_bias = !model.route_motion_bias;
+        Mission preview;
+        const bool current = m.layout == model.config.varied_obstacles && !m.zones.empty();
+        if (!current) preview.reset(model.config.varied_obstacles);
+        const auto &zones = current ? m.zones : preview.zones;
+        const auto &results = current ? m.results : preview.results;
+        const auto row = controls.height / 5;
+        const auto col = controls.width / 6;
+        const auto summary = std::string(current ? m.mode() : "Ready") +
+            (m.active() ? "  /  " + std::string(zones[m.task].name) : "") +
+            "     " + number(current ? m.seconds : 0,1) + " s     " + number(current ? m.speed : 0,2) + " m/s";
+        label(font, summary, controls.x, controls.y+2, 17, cyan);
+        unsigned matched = 0, measured = 0;
+        double sum = 0;
+        for (std::size_t i = 0; i < zones.size(); ++i) {
+            const float x = controls.x + static_cast<float>(i)*col;
+            const bool active = m.active() && m.task == i;
+            label(font, std::to_string(i+1)+"   "+zones[i].name, x, controls.y+row, 17, active ? amber : text);
+            if (i < results.size()) {
+                const auto &result = results[i];
+                if (result.error_m) {
+                    sum += *result.error_m;
+                    ++measured;
+                    if (*result.error_m <= 1) ++matched;
+                }
+                label(font, result.error_m ? error_distance(result.error_m) : result.outcome,
+                      x, controls.y+2*row, 17, result.error_m && *result.error_m <= 1 ? green : amber);
+                label(font, "Fix "+error_distance(result.fix_error_m)+"  /  "+std::to_string(result.attempts)+"x",
+                      x, controls.y+3*row, 15, muted);
+            } else {
+                const auto state = !active ? "Pending" : m.phase == MissionPhase::Transit ?
+                    std::string(m.mode()) : std::to_string(m.headings)+"/400";
+                label(font, state, x, controls.y+2*row, 16, active ? cyan : muted);
+            }
+        }
+        label(font, "Within 1 m   "+std::to_string(matched)+"/"+std::to_string(results.size())+
+              "      Estimates   "+std::to_string(measured)+"      Mean target error   "+
+              (measured ? error_distance(sum/measured) : "--"), controls.x + 0.46F*controls.width, controls.y+2, 16, text);
+        label(font, "Amber  planned path     /     Cyan  estimated trail     /     Green  candidate     /     Fix  AUV error",
+              controls.x, controls.y+4*row, 15, muted);
+        break;
+    }
     case TransportTab::Settings:
         draw_play_settings(model, font, controls, h, content_mouse);
         break;
@@ -2382,6 +2601,11 @@ void draw_interface(Model &model, RenderTexture2D world, const SonarTexture &son
                 }
             }
             py += 37;
+            if (button(font, "Near clutter", {px, py, half, 29}, drawer_mouse, model.near_filter))
+                model.near_filter = !model.near_filter;
+            if (button(font, "Mute hull (sim)", {px + half + 8, py, half, 29}, drawer_mouse, model.mute_hull))
+                model.mute_hull = !model.mute_hull;
+            py += 35;
             label(font, "Raw / All and Compare motion only", px, py, 16, muted);
             py += 32;
             label(font, "World view", px, py, 18, cyan);
@@ -2475,6 +2699,12 @@ void draw_interface(Model &model, RenderTexture2D world, const SonarTexture &son
                 y += static_cast<float>(size + 20);
             }
         }
+    }
+    static int applied_cursor = -1;
+    const int requested = hand_cursor_requested ? MOUSE_CURSOR_POINTING_HAND : MOUSE_CURSOR_DEFAULT;
+    if (!model.camera_dragging && applied_cursor != requested) {
+        SetMouseCursor(requested);
+        applied_cursor = requested;
     }
 }
 

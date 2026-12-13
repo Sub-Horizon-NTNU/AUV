@@ -109,6 +109,10 @@ The same CMake commands work with CMake 3.20+, a C++17 compiler and Ninja on `PA
 
 Run `sonar_sim --help` for options. Without `--config`, API defaults use reciprocal returns, legacy surfaces and no particles. The supplied example enables receiver paths with an effective 0.05 m radius and one allowed diffuse-return wall reflection, roughness (0.15 mm RMS at 750 kHz) and weak uniform water backscatter. The example pool is 50 × 25 × 3 m with the sonar centred and a 50 m range. Enable the point-scatterer stress test separately. Select a fresh output subdirectory for each run: existing `echoes.csv`, `paths.csv` or `profiles.csv` files cause an error rather than an overwrite. CSV writing is not atomic as a set; an I/O failure can leave partial files. Inspect those files and rerun with a fresh directory.
 
+For [RoboSub 2026](docs/robosub-2026.md), choose **Settings → Pool → Layout**
+and cycle to **RoboSub: practice** (4) or **RoboSub: finals** (5), then
+**Apply draft**. These layouts use fixed Woollett dimensions and course geometry.
+
 If Windows cannot load GCC runtime DLLs, use CLion's toolchain environment or the `PATH` setup above. Configuration and CLI errors exit with code 1; check the reported file, line or option before rerunning.
 
 ## Interactive raylib viewer (step 2)

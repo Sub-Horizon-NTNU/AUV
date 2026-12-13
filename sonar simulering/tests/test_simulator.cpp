@@ -1,4 +1,5 @@
 #include "sonar/io.hpp"
+#include "sonar/robosub.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -258,6 +259,26 @@ void hull_and_layer() {
     }
     check(profile_energy(sonar::simulate_ping(config, 0), false) < clear,
           "low mount shadows part of the downward fan");
+    {
+        auto test = config;
+        test.settings.max_outward_hits = 4;
+        test.settings.receiver_pulse_shaping = 1;
+        test.settings.speckle_strength = 0.5;
+        test.settings.receiver_span_db = 60;
+        bool tagged = false;
+        for (unsigned angle = 0; angle < 400 && !tagged; angle += 5) {
+            for (const auto &bin : sonar::simulate_ping(test, angle, 0.5).profile) {
+                check(bin.hull_intensity >= 0 && bin.hull_intensity <=
+                      (bin.direct_intensity + bin.multipath_intensity) * (1 + 1e-10),
+                      "hull label stays within received surface energy");
+                tagged |= bin.hull_intensity > 0;
+            }
+        }
+        check(tagged, "multi-contact paths through the hull are tagged");
+        test.auv_body = 0;
+        for (const auto &bin : sonar::simulate_ping(test, 0).profile)
+            check(bin.hull_intensity == 0, "no hull contribution without a vehicle");
+    }
     config.mount_height_m = 0.45;
     near(profile_energy(sonar::simulate_ping(config,0),false), clear, "higher mount clears the fan");
     config.auv_body = 0;
@@ -928,6 +949,49 @@ void pool_fixture_and_taper() {
     near(offset / center, gain * gain, "specular return applies both TX and RX taper");
 }
 
+void robosub_layouts() {
+    using Part = sonar::CoursePart;
+    for (unsigned layout : {sonar::robosub_2026_layout, sonar::robosub_2026_finals}) {
+        sonar::Config config;
+        sonar::select_robosub_course(config, layout);
+        sonar::validate(config);
+        const auto &course = sonar::robosub_course(layout);
+        const auto boxes = sonar::scene_boxes(config);
+        const bool practice = layout == sonar::robosub_2026_layout;
+        const int gates = practice ? 5 : 3;
+        check(boxes.size() == course.parts.size() && boxes.size() == config.obstacle_count,
+              "all RoboSub solids enter the acoustic scene with a map category");
+        const auto count = [&](Part part) { return std::count(course.parts.begin(), course.parts.end(), part); };
+        check(count(Part::Path) == 2 * gates * 5 && count(Part::SlalomRed) == 3 * gates &&
+              count(Part::SlalomWhite) == 6 * gates && count(Part::Pinger) == 6,
+              "each course has the handbook marker, slalom and pinger counts");
+        for (const auto &box : boxes) {
+            const auto center = (box.max_m + box.min_m) * 0.5;
+            const auto half = box.max_m - center;
+            for (double sx : {-1.0, 1.0}) {
+                for (double sy : {-1.0, 1.0}) {
+                    const auto corner = center + sonar::rotate_obstacle_offset(box, {sx * half.x, sy * half.y, 0});
+                    check(corner.x > 0 && corner.x < config.pool.length_m && corner.y > 0 &&
+                          corner.y < config.pool.width_m && box.min_m.z >= -1e-10 &&
+                          box.max_m.z <= config.pool.depth_m, "RoboSub geometry fits in the pool");
+                }
+            }
+        }
+        const auto blocked = [&](double x, double y, double z) {
+            return sonar::obstacle_blocks_segment(boxes, {x, y + 0.1, z}, {x, y - 0.1, z});
+        };
+        check(blocked(19.8, 18.85, 1.7) == practice && !blocked(19.8, 18.85, 1.0),
+              "B1 divider is above an open passage and removed in finals");
+        check(!blocked(9.8, 6, 0.91) && blocked(10, 6, 0.91),
+              "rays pass through apertures and hit the surrounding panel");
+        std::stringstream data;
+        sonar::write_config(data, config);
+        const auto restored = sonar::read_config(data);
+        check(restored.varied_obstacles == layout && restored.obstacle_count == config.obstacle_count,
+              "both competition scenes survive a saved configuration round trip");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -948,6 +1012,7 @@ int main() {
         {"obstacle echo and shadow", obstacle_echo_and_shadow},
         {"pool fixture and beam taper", pool_fixture_and_taper},
         {"mixed solid intersections", mixed_solids},
+        {"RoboSub competition layouts", robosub_layouts},
         {"water current advects scattering", water_current_advects_scattering},
         {"receiver specular geometry", receiver_specular_geometry},
         {"specular sampling and timing", specular_sampling_and_timing},

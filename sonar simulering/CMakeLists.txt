@@ -4,7 +4,7 @@ project(sonar_simulation VERSION 0.1.0 LANGUAGES CXX)
 option(SONAR_BUILD_VIEWER "Build the interactive raylib viewer (downloads pinned raylib)" OFF)
 option(SONAR_BUILD_BENCHMARK "Build the headless pool-estimation benchmark" OFF)
 
-add_library(sonar_core src/simulator.cpp)
+add_library(sonar_core src/simulator.cpp src/robosub.cpp)
 target_include_directories(sonar_core PUBLIC include)
 target_compile_features(sonar_core PUBLIC cxx_std_17)
 set_target_properties(sonar_core PROPERTIES CXX_EXTENSIONS OFF)
@@ -17,7 +17,7 @@ target_link_libraries(sonar_sim PRIVATE sonar_io)
 include(CTest)
 set(sonar_targets sonar_core sonar_io sonar_sim)
 if(SONAR_BUILD_VIEWER OR SONAR_BUILD_BENCHMARK)
-    add_library(sonar_inference visualization/inference.cpp)
+    add_library(sonar_inference visualization/inference.cpp visualization/mission.cpp)
     target_link_libraries(sonar_inference PUBLIC sonar_core)
     list(APPEND sonar_targets sonar_inference)
 endif()
@@ -41,7 +41,7 @@ if(SONAR_BUILD_VIEWER)
         GIT_REPOSITORY https://github.com/raysan5/raylib.git
         GIT_TAG 02566453880e06bec97f5b8160fa6fe1e98397ca) # Official 6.2 release.
     FetchContent_MakeAvailable(raylib)
-    add_executable(sonar_viewer visualization/main.cpp visualization/model.cpp visualization/view.cpp
+    add_executable(sonar_viewer visualization/main.cpp visualization/model.cpp visualization/view.cpp visualization/mission_control.cpp
         visualization/wavefront.cpp)
     target_link_libraries(sonar_viewer PRIVATE sonar_io sonar_inference raylib Threads::Threads)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS docs/controls.md)
@@ -59,7 +59,7 @@ if(BUILD_TESTING)
     add_test(NAME sonar_cli_invalid_angle COMMAND sonar_sim --angle-grad 400)
     set_tests_properties(sonar_cli_invalid_angle PROPERTIES WILL_FAIL TRUE)
     if(SONAR_BUILD_VIEWER)
-        add_executable(sonar_viewer_tests visualization/test_model.cpp visualization/model.cpp
+        add_executable(sonar_viewer_tests visualization/test_model.cpp visualization/model.cpp visualization/mission_control.cpp
             visualization/wavefront.cpp)
         target_link_libraries(sonar_viewer_tests PRIVATE sonar_io sonar_inference Threads::Threads)
         list(APPEND sonar_targets sonar_viewer_tests)

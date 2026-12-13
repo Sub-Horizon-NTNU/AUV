@@ -24,6 +24,7 @@ struct SonarTexture {
     bool history{};
     bool inverted{};
     NoiseFilter noise_filter{NoiseFilter::Off};
+    bool near_filter{}, mute_hull{};
     double gain_db{};
     double dynamic_range_db{};
     // One byte per range sample, with a row per heading.

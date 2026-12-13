@@ -14,10 +14,13 @@ Display changes pixels. Estimated pool changes wall selection. Object filter cha
 ## Pool
 
 ### Dimensions and pose
-Length X, width Y and depth Z are metres. Sonar X and Y start at the pool corner. Z is height above the floor. Coords instead reports offsets from the centre. Move sonar switches to the pool top view. Drag TX / RX and release to recalculate.
+Length X, width Y and depth Z are metres. Sonar X and Y start at the pool corner. Z is height above the floor. Coords instead reports offsets from the centre. Move sonar switches to the pool top view. Drag the hull or TX / RX and release to recalculate. The preview keeps the rotated hull within the pool. A red marker means an obstacle blocks the drop.
 
 ### Objects and Moving
 Choose up to 30 objects. Moving selects how many can change position with scene time. Fixed boxes give simple faces. Classic mix adds curved targets and plates. Mixed materials varies size, rotation, reflection and roughness. Irregular mix adds asymmetric prisms. Next seed changes the generated scene.
+
+### RoboSub 2026
+Cycle Layout to RoboSub practice or finals, then Apply draft. Top shows the handbook layout with approximate station positions. Practice includes the semi-final courses A and D. Finals joins A, B1 and B2. Divider lines are map annotations. The counter and object scores use individual physical parts. Select Move sonar to inspect another area.
 
 ### Fixture and Reflection
 Steps or a bench can break a wall outline. Reflection controls the energy fraction reflected by the fixture. Check whether an apparent extra wall follows the fixture when you change viewpoint.
@@ -114,6 +117,11 @@ Gain shifts brightness in decibels. A wider display span brings weaker returns i
 ### Noise filter
 Off shows the original combined image. Light and Strong subtract 1.5 or 3 times the lower quartile of positive samples per ping. Sparse pings pass unchanged. Strong can erase weak objects. This affects Raw returns / All and both Compare motion images only. Profile, estimates and test results use the original measurements.
 
+### Near clutter and Mute hull (sim)
+In Raw returns / All or Compare motion, try Near clutter first. At each range it subtracts the lower median intensity across the current scan before motion compensation. It uses at least 16 populated headings, includes measured zeros and fades the subtraction from 5 to 6 m. A small target can stand out against the shared water return. Broad targets covering half a sweep or more can also fade, especially in narrow sectors. Check the original image for shadows.
+
+Mute hull (sim) subtracts the received share of paths that contacted the vehicle, including indirect paths. It uses simulator labels unavailable to a real receiver. It leaves occlusion in place and cannot recover detail lost to clipping. With both options enabled, hull subtraction comes first. Both default to off and are saved in setups. Neither changes Profile, isolated channels, estimates or test results.
+
 ### All returns and Particle markers
 All returns animates accepted paths from a ping together. Turn it off to follow the selected echo. Particle markers hides or shows the points in the world view. To change their signal use Scatter.
 
@@ -121,6 +129,8 @@ All returns animates accepted paths from a ping together. Turn it off to follow 
 
 ### Ray paths and Details
 Cyan travels out and amber travels back. Purple shows where the receiver plots the echo. Select a return to inspect its route, time and length. Geometric routes can still appear when the receiver floor removes them from the image.
+
+By angle uses the selected ping's pose for the hull and ray paths. During rotation, Live ping previews the current heading independently of the last completed sector. This preview leaves recorded scans and estimates unchanged. Top and Side keep the pool scale fixed, so apparent echoes beyond the pool can fall outside the view.
 
 ### Wavefront
 A sampled front shows where emitted sound could travel. Cyan is incident and amber has reflected. Arrows indicate local direction. Green diffuse samples illustrate scattering. Hide diffuse samples removes the overlay. This view does not solve pressure or show every receiver connection.
@@ -139,8 +149,21 @@ The viewer takes up to 24 strong peaks per heading. It looks for perpendicular w
 ### Relaxed, Balanced and Strict
 These presets require at least 14, 18 or 26 supporting headings respectively, along with other continuity and strength checks. Relaxed tolerates gaps. Strict can drop distant walls. Changing strength refits cached measurements and resets tracks.
 
+### Last seen
+In Estimated pool a grey Last seen marker is a remembered pool position projected into the current sonar frame. Scanning elsewhere does not count as a miss. A new observation can refresh the track, while clear passes without a match reduce confidence. Memory expires after two nominal rotations worth of route updates without coverage. Moving objects may have left their last position.
+
 ### Compare motion
 Choose By angle first. The left image plots fresh bearings. The right projects samples into the final ping frame using simulated poses. History retains older bearings for up to eight updates and fades them. Turn it off to compare only fresh samples. Old objects can leave ghosts. History never feeds the estimator.
+
+## Mission
+
+Select Mission in the lower panel. Load practice A or finals if needed. Start mission holds the vehicle still for calibration, follows a planned path, then collects 400 pings at each stop. A second viewpoint can resolve an uncertain search. Home searches for the same gate again. Start Test recording first for a local mission-results.csv.
+
+### Speed and position
+The m/s control sets the mission speed limit. Sim changes playback speed. Motion bias adds execution error between sonar fixes. The controller integrates commands and assumes fixed heading and depth. Amber shows the plan and cyan the estimated trail.
+
+### Results
+Each task reports station centre error, Fix for AUV error and search count. Within 1 m includes skipped tasks in the denominator. Mean target error excludes missing estimates. Green marks a candidate, which can be the wrong object.
 
 ## Play and timing
 

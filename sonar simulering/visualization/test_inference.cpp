@@ -462,6 +462,31 @@ void object_persistence_and_wall_masks() {
     }
     check(tracks.front().corroborated_view && !tracks.front().confirmed(0.90),
           "a new viewpoint supports feedback and higher thresholds require more evidence");
+    {
+        auto partial = tracks;
+        viewer::ScanProfiles profiles;
+        viewer::HeadingPoses poses{};
+        profiles[200].resize(1);
+        const viewer::TrackCoverage coverage{profiles, poses, 0, 200};
+        for (int i = 0; i < 160; ++i)
+            viewer::update_object_tracks(partial, {}, {0, 0}, true, 50, &coverage);
+        check(partial.size() == 1 && partial.front().visible(0.75) && !partial.front().confirmed(0.75)
+              && partial.front().confidence == tracks.front().confidence && !partial.front().misses,
+              "looking aft holds the forward object as memory without counting misses");
+        auto expired = partial;
+        for (int i = 0; i < 40; ++i)
+            viewer::update_object_tracks(expired, {}, {0, 0}, false, 50, &coverage);
+        check(expired.empty(), "unobserved tracks still expire");
+        profiles[399].resize(1);
+        check(coverage.covers({2,0}, 50), "the beam wraps around the forward bearing");
+        poses[399].origin = {0, 1};
+        check(!coverage.covers({2,0}, 50), "coverage uses the acquisition origin");
+        poses[399] = {};
+        viewer::update_object_tracks(partial, {}, {0,0}, true, 50, &coverage);
+        check(partial.front().clear_misses == 1, "a clear forward pass can contradict the track");
+        viewer::update_object_tracks(partial, {{2.2,0}}, {0,0}, true, 50, &coverage);
+        check(partial.size() == 1 && partial.front().confirmed(0.75), "forward ping refreshes memory");
+    }
     viewer::update_object_tracks(tracks, {}, {0.6, 0});
     check(!tracks.front().confirmed(0.75) && tracks.front().visible(0.75),
           "an established object stays visible for a short dropout but cannot mask walls");

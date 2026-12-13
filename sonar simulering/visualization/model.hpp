@@ -1,6 +1,7 @@
 #pragma once
 
 #include "inference.hpp"
+#include "mission.hpp"
 #include "sonar/simulator.hpp"
 #include "wavefront.hpp"
 
@@ -23,9 +24,10 @@ enum class Channel { Combined, Direct, Multipath, Volume };
 enum class NoiseFilter { Off, Light, Strong };
 enum class Palette { Classic, Monochrome, Grayscale };
 double display_noise_cutoff(const std::vector<sonar::RangeBin> &profile, NoiseFilter filter);
+std::vector<double> near_background(const ScanProfiles &profiles, bool mute_hull);
 enum class RoutePattern { Ellipse, FigureEight, WallPass, Zigzag, ObjectOrbit };
 enum class SettingsTab { Pool, Scattering, Current, Receiver, ObjectFilter, Saved, Vehicle };
-enum class TransportTab { Play, Settings, Coords };
+enum class TransportTab { Play, Settings, Coords, Mission };
 enum class RouteControl { Scripted, Estimated };
 std::filesystem::path setup_directory();
 
@@ -62,12 +64,19 @@ struct PastPing {
 };
 
 struct PreciseObjectFix {
+    struct BoxError {
+        unsigned box_id{};
+        double center_error_m{};
+    };
+
     PointXY point;
     double spread_m{};
     bool shadow_corroborated{};
+    std::optional<BoxError> nearest_box;
 };
 
 double ping360_heading_interval(const sonar::Settings &settings);
+sonar::Vec3 pose_direction(const sonar::Pose &pose, sonar::Vec3 value);
 
 // A worker builds this value from copied inputs without accessing Model or graphics.
 struct ScanSnapshot {
@@ -200,6 +209,9 @@ struct Model {
     std::optional<PreciseObjectFix> precise_fix;
     void localize_nearest_object();
     TransportTab transport_tab{TransportTab::Play};
+    Mission mission;
+    void start_mission();
+    void stop_mission();
     static constexpr unsigned route_steps = 120;
     static constexpr double route_step_seconds = 0.2;
     bool route_playing{};
@@ -229,6 +241,7 @@ struct Model {
     bool compare_motion{};
     Channel channel{Channel::Combined};
     NoiseFilter noise_filter{NoiseFilter::Off};
+    bool near_filter{}, mute_hull{};
     Palette palette{Palette::Classic};
     bool show_legend{true};
     bool inspect_pixels{true};
@@ -242,6 +255,8 @@ struct Model {
     bool move_sonar_mode{};
     bool position_dragging{};
     sonar::Vec3 position_preview;
+    sonar::Vec3 drag_offset{};
+    bool preview_move(sonar::Vec3 position);
     GeometricWavefront wavefront;
     std::filesystem::path config_path;
     std::size_t selected{};
@@ -285,6 +300,8 @@ struct Model {
     bool load_setup(const std::filesystem::path &path);
     void change_angle(int delta);
     void set_angle(unsigned angle, bool manual = true);
+    bool live_ping_preview{};
+    sonar::Config ray_config() const;
     void advance_scan(double seconds);
     void set_scan_playing(bool enabled);
     void set_channel(Channel new_channel);
@@ -369,6 +386,12 @@ struct Model {
     // Never reset while running on a UI path. The future may join during Model destruction.
     std::future<ScanSnapshot> route_future;
     void invalidate_route_work();
+    void advance_mission(double seconds);
+    void finish_mission_sweep();
+    void plan_mission_leg();
+    void complete_task(const std::string &outcome, std::optional<PointXY> candidate);
+    void clear_mission_scan();
+    void sample_mission_pings(unsigned count);
     bool apply_scan(const sonar::Config &candidate, unsigned angle, bool keep_history);
     void install_snapshot(ScanSnapshot snapshot, bool preserve_playback,
                           bool keep_tracking = false,

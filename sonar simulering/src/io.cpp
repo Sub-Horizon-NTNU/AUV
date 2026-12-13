@@ -1,4 +1,5 @@
 #include "sonar/io.hpp"
+#include "sonar/robosub.hpp"
 
 #include <charconv>
 #include <fstream>
@@ -180,6 +181,10 @@ Config read_config(std::istream &input) {
     }
     if (input.bad()) {
         throw std::runtime_error("failed while reading configuration");
+    }
+    if (is_robosub(config.varied_obstacles)) {
+        // Also upgrade saved setups from the initial, 30-piece practice scene.
+        config.obstacle_count = static_cast<unsigned>(robosub_course(config.varied_obstacles).solids.size());
     }
     validate(config);
     return config;

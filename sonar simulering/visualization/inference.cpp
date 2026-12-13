@@ -1160,9 +1160,27 @@ bool ObjectTrack::visible(double threshold) const {
            confidence >= std::max(0.20, threshold - 0.25);
 }
 
+bool TrackCoverage::covers(PointXY offset, double range_m) const {
+    // Rotate the pool offset into the end frame, then test each captured beam
+    // from its own origin. This also handles a sector crossing heading zero.
+    const double c = std::cos(yaw_deg * radians), s = std::sin(yaw_deg * radians);
+    const double x = c * offset[0] + s * offset[1], y = c * offset[1] - s * offset[0];
+    for (unsigned h = 0; h < profiles.size(); ++h) {
+        if (profiles[h].empty()) continue;
+        const auto &pose = poses[h];
+        const double dx = x - pose.origin[0], dy = y - pose.origin[1];
+        const double r = std::hypot(dx, dy);
+        if (r < sonar::minimum_range_m || r > range_m) continue;
+        const double delta = std::atan2(dy, dx) / radians - pose.yaw_deg - h * 0.9;
+        if (std::abs(std::remainder(delta, 360.0)) <= sonar::horizontal_beam_width_deg / 2)
+            return true;
+    }
+    return false;
+}
+
 void update_object_tracks(std::vector<ObjectTrack> &tracks,
                           const std::vector<TrackObservation> &observations, PointXY view,
-                          bool registered, double range_m) {
+                          bool registered, double range_m, const TrackCoverage *coverage) {
     constexpr double duplicate_radius_m = 0.45;
     const auto distance = [](PointXY a, PointXY b) {
         return std::hypot(a[0] - b[0], a[1] - b[1]);
@@ -1207,7 +1225,8 @@ void update_object_tracks(std::vector<ObjectTrack> &tracks,
             track.shadow_view_diverse = lengths > 0 && a[0] * b[0] + a[1] * b[1] <=
                                         std::cos(8 * radians) * lengths;
         }
-        const double update_weight = track.misses > 0 ? 0.65 : 0.35;
+        const double update_weight = track.misses || track.unobserved_updates ? 0.65 : 0.35;
+        track.unobserved_updates = 0;
         for (unsigned axis = 0; axis < 2; ++axis) {
             track.center_xy_m[axis] += update_weight * (point[axis] - track.center_xy_m[axis]);
         }
@@ -1225,6 +1244,11 @@ void update_object_tracks(std::vector<ObjectTrack> &tracks,
             auto &track = tracks[i];
             const double ox = track.center_xy_m[0] - view[0];
             const double oy = track.center_xy_m[1] - view[1];
+            if (coverage && (!registered || !coverage->covers({ox, oy}, range_m))) {
+                ++track.unobserved_updates;
+                continue;
+            }
+            track.unobserved_updates = 0;
             const double distance_m = std::hypot(ox, oy);
             // A nearer return along the line of sight can hide a stationary target.
             // Use observed candidates, never the simulator's obstacle identities.
@@ -1244,8 +1268,9 @@ void update_object_tracks(std::vector<ObjectTrack> &tracks,
             track.clear_misses += clear_view ? 1U : 0U;
         }
     }
-    tracks.erase(std::remove_if(tracks.begin(), tracks.end(), [](const auto &track) {
-                     return track.misses >= (track.best_confidence > 0 ? 160U : 3U) ||
+    tracks.erase(std::remove_if(tracks.begin(), tracks.end(), [coverage](const auto &track) {
+                     return (coverage && track.unobserved_updates >= coverage->max_unobserved_updates) ||
+                            track.misses >= (track.best_confidence > 0 ? 160U : 3U) ||
                             track.clear_misses >= 12 || track.confidence < 0.2;
                  }), tracks.end());
     for (std::size_t i = 0; registered && i < observations.size() && tracks.size() < 40; ++i) {

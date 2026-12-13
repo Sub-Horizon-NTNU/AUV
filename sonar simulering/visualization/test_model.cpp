@@ -149,10 +149,68 @@ void estimated_route_steers_from_the_fix() {
     check(!missing.route_playing, "estimated route waits for an initial two-axis fix");
 }
 
+void sonar_mission_planning() {
+    viewer::Mission m;
+    m.reset(sonar::robosub_2026_layout);
+    check(m.phase == viewer::MissionPhase::Calibrate && m.zones.size() == 6 &&
+          m.zones.back().kind == sonar::CoursePart::Gate, "station sequence returns to the gate");
+    m.position = {5,21.6};
+    viewer::ScanProfiles empty;
+    m.observe({}, 0, empty);
+    check(m.hypotheses.empty(), "a zone prior alone never counts as a detection");
+    std::vector<viewer::EstimatedObject> posts(2);
+    posts[0].center_xy_m = {2.5,-1.48};
+    posts[1].center_xy_m = {2.5,1.48};
+    for (auto &post : posts) post.support_angles = 4;
+    m.observe(posts, -90, empty);
+    check(m.hypotheses.size() == 1 && std::abs(m.hypotheses[0].point[1]-19.1)<1e-6,
+          "compatible posts give a sonar-derived gate position");
+    posts[1].center_xy_m = {2.5,0};
+    m.observe(posts, -90, empty);
+    check(m.hypotheses.empty(), "incompatible returns do not create a gate");
+    m.task = 2;
+    m.position = {6,15};
+    m.obstacles = {{7,14}};
+    check(m.plan(0.65) && !m.path.empty(), "a safe observation area is reachable");
+    for (const auto &point : m.path)
+        check(std::hypot(point[0]-7,point[1]-14)>=0.65, "field avoids obstacle margin");
+    for (int i=0; i<1000 && m.next<m.path.size(); ++i) {
+        const auto d = m.command(0.08);
+        check(std::hypot(d[0],d[1]) <= 0.08*m.speed_limit+1e-9, "speed bounded per simulation second");
+        m.position[0] += d[0];
+        m.position[1] += d[1];
+    }
+    check(m.next == m.path.size() && std::abs(std::hypot(m.position[0]-10,m.position[1]-11)-2.7)<0.21,
+          "route stops in the observation ring");
+    m.obstacles = {{10,11}};
+    check(!m.plan(4.), "a fully blocked goal cannot receive a path");
+    viewer::Model model({});
+    sonar::select_robosub_course(model.config,sonar::robosub_2026_finals);
+    model.start_mission();
+    const auto start = model.config.pose.position_m;
+    model.tick(2*viewer::ping360_heading_interval(model.config.settings));
+    check(model.mission.headings==2 && model.mission.phase==viewer::MissionPhase::Calibrate,
+          "calibration uses actual ping timing");
+    model.mission.paused = true;
+    model.tick(20);
+    near(model.config.pose.position_m,start,"calibration never moves the vehicle");
+    check(model.mission.headings==2,"paused mission does not collect samples");
+    model.stop_mission();
+    check(!model.mission.active(),"manual stop cancels acquisition");
+}
+
 void timed_route_calibrates_before_moving() {
     viewer::Model model({});
     model.set_route_control(viewer::RouteControl::Estimated);
+    viewer::ObjectTrack forward;
+    forward.center_xy_m = {2, 0};
+    forward.best_confidence = forward.confidence = 0.9;
+    model.object_tracks = {forward};
     model.set_sweep_coverage(25);
+    check(model.object_tracks.size() == 1 && model.track_on_image(model.object_tracks.front()) &&
+          !model.object_tracks.front().confirmed(model.object_threshold),
+          "changing coverage preserves the last known position without a fresh confirmation");
+    model.object_tracks.clear();
     check(model.history.size() == 400 && !model.history[1].samples.empty() &&
           model.history[399].samples.empty() && model.history[1].age == 1,
           "only missing bearings retain the preceding full scan");
@@ -160,6 +218,18 @@ void timed_route_calibrates_before_moving() {
               model.scan[1].empty() && model.sweep->poses[399].time_s < 0,
           "a partial sweep uses 100 consecutive timestamps and wraps through heading zero");
     const double interval = viewer::ping360_heading_interval(model.config.settings);
+    model.set_angle(399);
+    check(!model.ping.echoes.empty(), "historical angle has a ray to display");
+    near(model.ray_config().pose.position_m, model.ping.echoes.front().path.front().position_m,
+         "the displayed vehicle follows the selected ping origin");
+    model.set_scan_playing(true);
+    model.advance_scan(interval * 2.1);
+    check(model.live_ping_preview && model.scan[1].empty() && !model.ping.echoes.empty(),
+          "the live head previews rays beyond the cached sector without filling it");
+    near(model.ping.echoes.front().path.front().position_m, model.config.pose.position_m,
+         "live rays start at the current mount");
+    model.set_scan_playing(false);
+    model.set_angle(0);
     check(std::abs(model.sweep->poses[399].time_s + interval) < 1e-12 &&
               std::abs(model.head_rate_grad_s() * interval - 1) < 1e-12,
           "the head animation and acquisition use the same ping interval");
@@ -224,6 +294,7 @@ void saved_setups_restore_scene_and_viewer_options() {
     model.route_motion_bias = true;
     model.simulation_speed = 16;
     model.calibration_step = 4;
+    model.near_filter = model.mute_hull = true;
     model.gain_db = 10;
     const auto directory = std::filesystem::temp_directory_path() /
         ("sonar-saved-setups-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -241,7 +312,7 @@ void saved_setups_restore_scene_and_viewer_options() {
               restored.route_control == viewer::RouteControl::Estimated &&
               restored.route_pattern == viewer::RoutePattern::FigureEight && restored.route_motion_bias &&
               restored.gain_db == 10 && restored.simulation_speed == 16 && restored.calibration_step == 4 &&
-              !restored.route_playing,
+              restored.near_filter && restored.mute_hull && !restored.route_playing,
           "saved setup restores physics and viewer settings without starting route motion");
     for (const auto &path : restored.saved_setups) {
         std::filesystem::remove(path);
@@ -386,6 +457,11 @@ void receiver_seed_preserves_supported_walls() {
     check(std::hypot(x - std::clamp(x, box.min_m.x, box.max_m.x),
                      y - std::clamp(y, box.min_m.y, box.max_m.y)) < 0.3,
           "the repeatable precision return is close to the simulated box footprint");
+    const auto &accuracy = model.precise_fix->nearest_box;
+    const auto center = (box.min_m + box.max_m) * 0.5;
+    check(accuracy && accuracy->box_id == 1 &&
+              std::abs(accuracy->center_error_m - std::hypot(x - center.x, y - center.y)) < 1e-9,
+          "Coords can report planar precision error against the simulated box centre");
 }
 
 } // namespace
@@ -406,7 +482,40 @@ int main() {
                   row[99].combined_intensity() == 102,
                   "display filtering uses combined samples and leaves the scan intact");
         }
+        {
+            viewer::ScanProfiles scan;
+            for (unsigned i = 0; i < 16; ++i) {
+                scan[i].resize(3);
+                for (unsigned j = 0; j < 3; ++j) {
+                    auto &bin = scan[i][j];
+                    bin.center_range_m = j == 0 ? 1 : 4.5 + j;
+                    bin.volume_intensity = 2;
+                    bin.multipath_intensity = bin.hull_intensity = 3;
+                }
+            }
+            scan[1][0].direct_intensity = 0.25;
+            const auto background = viewer::near_background(scan, false);
+            check(background == std::vector<double>{5, 2.5} &&
+                  scan[1][0].combined_intensity() - background[0] == 0.25 &&
+                  viewer::near_background(scan, true) == std::vector<double>{2, 1},
+                  "remove common energy, preserve local excess and taper before distant bins");
+            scan[15].clear();
+            check(viewer::near_background(scan, false).empty(), "pass sparse sweeps unchanged");
+        }
         viewer::ErrorSamples errors;
+        {
+            viewer::Model vehicle({});
+            auto cfg = vehicle.config;
+            cfg.auv_body = 3;
+            cfg.pose.yaw_deg = 43;
+            cfg.obstacle_count = 1;
+            check(vehicle.apply(cfg, 0), "set up a rotated hull");
+            check(vehicle.preview_move({-1, -1, 0}) && vehicle.move_stationary(vehicle.position_preview),
+                  "edge drag keeps all rotated hull corners inside the pool");
+            const auto box = sonar::obstacle_boxes(cfg).front();
+            check(!vehicle.preview_move((box.min_m + box.max_m) * 0.5),
+                  "drag preview catches blocked drops before recalculating");
+        }
         check(!errors.percentile(90), "percentiles require samples");
         for (const double value : {1.5, 0.5, 2.5, 1.0, 0.25, 1.25, 0.75, 2.0, 0.1, 3.0}) {
             errors.add(value);
@@ -418,6 +527,7 @@ int main() {
         stationary_contour_stack_uses_independent_frames();
         object_orbit_selects_target_and_counts_scans();
         estimated_route_steers_from_the_fix();
+        sonar_mission_planning();
         timed_route_calibrates_before_moving();
         saved_setups_restore_scene_and_viewer_options();
         receiver_seed_preserves_supported_walls();

@@ -114,15 +114,25 @@ struct ObjectTrack {
     double best_confidence{}; // Highest score earned over at least three consecutive hits.
     bool shadow_only{};
     bool shadow_view_diverse{};
+    unsigned unobserved_updates{}; // A missing bearing is not a negative observation.
     bool visible(double threshold) const;
     bool confirmed(double threshold) const {
-        return misses == 0 && visible(threshold) && confidence >= threshold;
+        return !unobserved_updates && misses == 0 && visible(threshold) && confidence >= threshold;
     }
+};
+
+struct TrackCoverage {
+    const ScanProfiles &profiles;
+    const HeadingPoses &poses;
+    double yaw_deg{};
+    unsigned max_unobserved_updates{};
+    bool covers(PointXY offset, double range_m) const;
 };
 
 void update_object_tracks(std::vector<ObjectTrack> &tracks,
                           const std::vector<TrackObservation> &observations,
-                          PointXY view_xy_m, bool registered = true, double range_m = 50);
+                          PointXY view_xy_m, bool registered = true, double range_m = 50,
+                          const TrackCoverage *coverage = nullptr);
 
 struct InferenceTiming {
     double shared_ms{}; // Validation, storage and common range peaks.

@@ -1,4 +1,5 @@
 #include "sonar/simulator.hpp"
+#include "sonar/robosub.hpp"
 
 #include <algorithm>
 #include <array>
@@ -353,6 +354,8 @@ void accumulate_profile(const Config &config, const Echo &echo, std::vector<Rang
     const double start = echo.apparent_range_m;
     const double end = start + pulse_width_m;
     const auto first_bin = static_cast<std::size_t>(start / bin_width);
+    const bool touches_hull = config.auv_body && std::any_of(echo.path.begin(), echo.path.end(),
+        [&](const PathVertex &vertex) { return is_hull(config, vertex.obstacle_id); });
     for (std::size_t index = first_bin; index < profile.size(); ++index) {
         const double lower = static_cast<double>(index) * bin_width;
         if (lower >= end) {
@@ -362,6 +365,7 @@ void accumulate_profile(const Config &config, const Echo &echo, std::vector<Rang
         const double overlap =
             std::max(0.0, std::min(end, upper) - std::max({start, lower, minimum_range_m}));
         const double contribution = echo.relative_intensity * overlap / pulse_width_m;
+        if (touches_hull) profile[index].hull_intensity += contribution;
         if (echo.kind == EchoKind::Volume) {
             profile[index].volume_intensity += contribution;
         } else if (echo.is_multipath()) {
@@ -973,6 +977,7 @@ void apply_receiver_effects(const Config &config, Ping &ping) {
             const double gain = 1 + settings.speckle_strength * (field - 1);
             bin.direct_intensity *= gain;
             bin.multipath_intensity *= gain;
+            bin.hull_intensity *= gain;
         }
         if (settings.receiver_noise_mean > 0 && bin.center_range_m >= minimum_range_m) {
             bin.receiver_noise = settings.receiver_noise_mean *
@@ -999,6 +1004,7 @@ void digitize(const Settings &settings, std::vector<RangeBin> &profile) {
         const double scale = levels[code] / input;
         bin.direct_intensity *= scale;
         bin.multipath_intensity *= scale;
+        bin.hull_intensity *= scale;
         bin.volume_intensity *= scale;
         bin.receiver_noise *= scale;
     }
@@ -1016,7 +1022,8 @@ void shape_receiver_profile(const Settings &settings, std::vector<RangeBin> &pro
     const double decay = std::exp(-sample_time_s / response_time_s);
     const double input_gain = -std::expm1(-sample_time_s / response_time_s);
     constexpr std::array channels{&RangeBin::direct_intensity, &RangeBin::multipath_intensity,
-                                  &RangeBin::volume_intensity, &RangeBin::receiver_noise};
+                                  &RangeBin::volume_intensity, &RangeBin::receiver_noise,
+                                  &RangeBin::hull_intensity};
     RangeBin previous{};
     for (auto &bin : profile) {
         for (const auto channel : channels) {
@@ -1147,6 +1154,9 @@ const char *return_kind_name(ReturnKind kind) {
 }
 
 std::vector<ObstacleBox> obstacle_boxes(const Config &config) {
+    if (is_robosub(config.varied_obstacles)) {
+        return robosub_course(config.varied_obstacles).solids;
+    }
     // The original six layouts are fixed for reproducible benchmark controls.
     static const std::array<ObstacleBox, max_obstacles> layout{{
         {{.30, .44, .12}, {.37, .56, .82}}, {{.57, .62, .20}, {.65, .72, .72}},
@@ -1409,9 +1419,17 @@ void validate(const Config &config) {
         throw std::invalid_argument("unsupported return_model");
     }
     require_range(config.settings.receiver_radius_m, 0.0001, 0.5, "receiver_radius_m");
-    require_count(config.obstacle_count, 0, max_obstacles, "obstacle_count");
-    require_count(config.varied_obstacles, 0, 3, "varied_obstacles");
-    require_count(config.moving_obstacle_count, 0, config.obstacle_count, "moving_obstacle_count");
+    require_count(config.varied_obstacles, 0, robosub_2026_finals, "varied_obstacles");
+    if (is_robosub(config.varied_obstacles)) {
+        if (config.pool.length_m != course_length || config.pool.width_m != course_width ||
+            config.pool.depth_m != course_depth || config.moving_obstacle_count ||
+            config.obstacle_count != robosub_course(config.varied_obstacles).solids.size()) {
+            throw std::invalid_argument("RoboSub uses the fixed Woollett pool and static course props");
+        }
+    } else {
+        require_count(config.obstacle_count, 0, max_obstacles, "obstacle_count");
+        require_count(config.moving_obstacle_count, 0, config.obstacle_count, "moving_obstacle_count");
+    }
     require_range(config.obstacle_time_s, 0, 86400, "obstacle_time_s");
     require_count(config.pool_fixture, 0, 2, "pool_fixture");
     require_range(config.fixture_reflection, 0, 1, "fixture_reflection");
@@ -1609,6 +1627,7 @@ Ping simulate_ping(const Config &config, unsigned angle_grad, double signal_rati
         for (auto &bin : ping.profile) {
             bin.direct_intensity *= signal_ratio;
             bin.multipath_intensity *= signal_ratio;
+            bin.hull_intensity *= signal_ratio;
             bin.volume_intensity *= signal_ratio;
         }
         for (auto &echo : ping.echoes) echo.relative_intensity *= signal_ratio;

@@ -87,6 +87,7 @@ int main(int argc, char **argv) {
         bool returns = false;
         bool details = false;
         bool move_sonar = false;
+        bool mission = false;
         for (int index = 1; index < argc; ++index) {
             const std::string argument = argv[index];
             if (argument == "--smoke-test") {
@@ -167,6 +168,8 @@ int main(int argc, char **argv) {
                 scattering_controls = true;
             } else if (argument == "--guide") {
                 guide = true;
+            } else if (argument == "--mission") {
+                mission = true;
             } else if (argument == "--move-sonar") {
                 move_sonar = true;
             } else if (argument == "--details") {
@@ -192,7 +195,7 @@ int main(int argc, char **argv) {
                     << "sonar_viewer [--config FILE] [--wavefront] [--scattering] [--smoke-test] "
                        "[--screenshot FILE.png] [--width N --height N] [--guide] [--scan360] "
                        "[--align-sonar] [--returns] [--details] [--move-sonar] [--vehicle] "
-                       "[--display] [--denoise] [--sweep-coverage N] [--compare-motion]\n"
+                       "[--display] [--denoise] [--sweep-coverage N] [--compare-motion] [--mission]\n"
                        "Interactive stationary Ping360 model. Illustrative defaults if no config.\n"
                        "Arrows: angle/echo, Space: pause, Escape: close.\n"
                        "Smoke test renders 8 frames then exits. Screenshot is written only when "
@@ -283,6 +286,10 @@ int main(int argc, char **argv) {
             }
         }
         model.set_scan_playing(scan || model.route_calibrating);
+        if (mission) {
+            model.transport_tab = viewer::TransportTab::Mission;
+            model.start_mission();
+        }
         if (smoke_test && returns) {
             model.progress = 0.3;
             model.playing = false;

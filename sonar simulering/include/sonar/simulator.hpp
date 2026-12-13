@@ -37,6 +37,12 @@ struct Pool {
 
 inline constexpr double obstacle_reflection = 0.65;
 inline constexpr unsigned max_obstacles = 30;
+inline constexpr unsigned robosub_2026_layout = 4;
+inline constexpr unsigned robosub_2026_finals = 5;
+
+inline bool is_robosub(unsigned layout) {
+    return layout == robosub_2026_layout || layout == robosub_2026_finals;
+}
 
 enum class ObstacleShape { Box, Sphere, Cylinder, Plate, Prism };
 
@@ -154,7 +160,7 @@ struct Config {
     unsigned moving_obstacle_count{}; // First N boxes follow seeded paths.
     unsigned obstacle_seed{42};
     double obstacle_time_s{};
-    unsigned varied_obstacles{}; // 0: boxes, 1: classic, 2: materials, 3: irregular mix.
+    unsigned varied_obstacles{}; // 0–3: generic layouts, 4–5: RoboSub practice and finals.
     unsigned pool_fixture{}; // 0: none, 1: steps, 2: wall bench.
     double fixture_reflection{0.75};
     unsigned auv_body{}; // 0 off, 1 compact, 2 twin hull, 3 tapered.
@@ -228,6 +234,8 @@ struct RangeBin {
     double multipath_intensity{};
     double volume_intensity{};
     double receiver_noise{};
+    // Diagnostic subset of the mixed signal. Never add it to combined_intensity().
+    double hull_intensity{};
 
     double combined_intensity() const {
         return direct_intensity + multipath_intensity + volume_intensity + receiver_noise;
