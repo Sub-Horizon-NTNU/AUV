@@ -4,6 +4,11 @@ Use this folder for context that should travel with the `sonar` branch. Put open
 
 ## Resume on another PC
 
+For Mission, start with [Sonar autonomy](../sonar%20simulering/docs/autonomy.md).
+Keep station truth in scoring. The stationary sweep supplies the wall fix and
+target candidates. Transit pings are previews. See the worked Recon result
+before interpreting low position error as successful target localization.
+
 The [candidate sonar setup](../sonar%20simulering/docs/candidate-sonar-setup.md)
 links the 36 m mission and CPU benchmarks. The proposed correction schedule
 still needs testing against logged DVL and Ping360 data.

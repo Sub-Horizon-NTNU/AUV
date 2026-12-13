@@ -17,12 +17,16 @@ From `sonar simulering`, run either example with a viewer build.
 
 ## Sonar search
 
+See [Sonar autonomy](autonomy.md) for the state machine, planning equations,
+target selection rules and a worked mission log.
+
 This is the first simulation stage of the [autonomy proposal on main](https://github.com/Sub-Horizon-NTNU/AUV/blob/6084620/software/autonomi/kanditat%20l%C3%B8sning/README.md).
 Choose **Mission → Start mission** from the start area with a level sonar.
 Use **Test** to start local recording first if you want the CSV files.
 The controller searches for Gate, Slalom, Recon, Deploy, Restore and then the
 same gate again for Home. It stops at an observation distance for each task.
-It does not execute the physical tasks, pass through the gate or perform judging.
+It can travel through a gate opening. It does not verify a competition gate
+pass, execute the physical tasks or perform judging.
 
 * Calibration and each search collect 400 stationary pings at the configured
   range-dependent rate. At 50 m that is about 33 simulated seconds per turn.

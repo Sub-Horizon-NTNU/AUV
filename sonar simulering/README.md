@@ -1,5 +1,8 @@
 # Ping360 numerical sonar simulation
 
+**[Sonar autonomy](docs/autonomy.md)** explains how the AUV estimates its
+position, plans a route, searches each station and measures its errors.
+
 See the [candidate Ping360 setup for pool missions](docs/candidate-sonar-setup.md)
 for scan choices, drift correction, object search and the evidence behind them.
 
