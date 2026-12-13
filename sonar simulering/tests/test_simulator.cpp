@@ -241,6 +241,53 @@ void invalid_config_and_parser() {
     }
 }
 
+void hull_and_layer() {
+    auto config = single_ray();
+    auto &s = config.settings;
+    s.return_model = sonar::ReturnModel::ReceiverPaths;
+    s.vertical_rays = 11;
+    s.max_outward_hits = 1;
+    const double clear = profile_energy(sonar::simulate_ping(config, 0), false);
+    for (unsigned shape : {1U,2U,3U}) {
+        config.auv_body = shape;
+        const auto scene = sonar::scene_boxes(config);
+        check(sonar::obstacle_boxes(config).empty(), "hull is not a scored target");
+        const auto down = sonar::next_contact(config.pose.position_m, {0,0,-1}, config.pool, scene);
+        near(down.distance_m, config.mount_height_m, "deck is below TX");
+        check(sonar::is_hull(config,down.obstacle_id), "deck blocks a downward ray");
+    }
+    check(profile_energy(sonar::simulate_ping(config, 0), false) < clear,
+          "low mount shadows part of the downward fan");
+    config.mount_height_m = 0.45;
+    near(profile_energy(sonar::simulate_ping(config,0),false), clear, "higher mount clears the fan");
+    config.auv_body = 0;
+    config.obstacle_count = 1;
+    s.layer_speed_delta_m_s = -30;
+    for (unsigned h = 0; h < 400; ++h) {
+        const auto ping = sonar::simulate_ping(config, h);
+        for (const auto &echo : ping.echoes) {
+            if (echo.return_kind != sonar::ReturnKind::Refracted) continue;
+            check(echo.path.size() == 5 && echo.return_start_vertex == 2 && !echo.is_multipath(),
+                  "water interface does not count as another reflection");
+            const auto outer = echo.path[1].position_m - echo.path[0].position_m;
+            const auto inner = echo.path[2].position_m - echo.path[1].position_m;
+            const double a = sonar::length(outer), b = sonar::length(inner);
+            const double c = s.sound_speed_m_s, slow = c + s.layer_speed_delta_m_s;
+            near(echo.travel_time_s, 2 * (a / c + b / slow), "piecewise travel time");
+            near(echo.apparent_range_m, c * echo.travel_time_s / 2, "range uses receiver speed");
+            const auto mask = echo.path[2].surface_mask;
+            const auto sine = [mask](sonar::Vec3 v) {
+                const double normal = mask & 3 ? v.x : mask & 12 ? v.y : v.z;
+                return std::sqrt(std::max(0.0,1 - normal*normal / sonar::dot(v,v)));
+            };
+            if (sine(outer) < 0.01) continue;
+            near(sine(inner) / sine(outer), slow / c, "Snell law", 1e-7);
+            return;
+        }
+    }
+    check(false, "expected an oblique object return");
+}
+
 void receiver_limits_and_edges() {
     auto config = single_ray();
     auto &s = config.settings;
@@ -894,6 +941,7 @@ int main() {
         {"invalid config and parser", invalid_config_and_parser},
         {"receiver effects", receiver_effects},
         {"receiver limits and edges", receiver_limits_and_edges},
+        {"vehicle and water layer", hull_and_layer},
         {"roughness surface model", roughness_surface_model},
         {"volume scattering", volume_scattering},
         {"uniform water backscatter", uniform_water_backscatter},

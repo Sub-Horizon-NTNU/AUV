@@ -87,6 +87,8 @@ auto numeric_fields(Scene &config) {
         {"speckle_strength", &config.settings.speckle_strength},
         {"receiver_noise_mean", &config.settings.receiver_noise_mean},
         {"receiver_floor", &config.settings.receiver_floor},
+        {"mount_height_m", &config.mount_height_m},
+        {"layer_speed_delta_m_s", &config.settings.layer_speed_delta_m_s},
         {"water_backscatter_per_m", &config.settings.water_backscatter_per_m},
         {"water_current_x_m_s", &config.settings.water_current_x_m_s},
         {"water_current_y_m_s", &config.settings.water_current_y_m_s},
@@ -103,6 +105,7 @@ auto count_fields(Scene &config) {
         {"obstacle_count", &config.obstacle_count},
         {"varied_obstacles", &config.varied_obstacles},
         {"pool_fixture", &config.pool_fixture},
+        {"auv_body", &config.auv_body},
         {"beam_taper", &config.settings.beam_taper},
         {"moving_obstacle_count", &config.moving_obstacle_count},
         {"obstacle_seed", &config.obstacle_seed},
@@ -263,7 +266,9 @@ void write_csv(const Config &config, unsigned angle_grad, bool full_scan,
                 paths << ping_id << ',' << echo_id << ',' << vertex_id << ',' << vertex.position_m.x
                       << ',' << vertex.position_m.y << ',' << vertex.position_m.z << ','
                       << static_cast<unsigned>(vertex.surface_mask) << ','
-                      << (vertex.volume_scatter ? "particle"
+                      << (vertex.layer_boundary ? "water-layer"
+                          : is_hull(config, vertex.obstacle_id) ? "auv-hull"
+                          : vertex.volume_scatter ? "particle"
                           : fixture ? "fixture-" + std::to_string(vertex.obstacle_id - config.obstacle_count) +
                                           ":" + surface_labels(vertex.surface_mask)
                           : vertex.obstacle_id ? std::string(config.varied_obstacles ? "object-" : "box-") +
@@ -272,7 +277,9 @@ void write_csv(const Config &config, unsigned angle_grad, bool full_scan,
                                                                           : "reflector")
                                                : surface_labels(vertex.surface_mask))
                       << ','
-                      << (vertex.volume_scatter ? "volume"
+                      << (vertex.layer_boundary ? "interface"
+                          : is_hull(config, vertex.obstacle_id) ? "vehicle"
+                          : vertex.volume_scatter ? "volume"
                           : fixture            ? "fixture"
                           : vertex.obstacle_id  ? "obstacle"
                           : vertex.surface_mask ? "surface"

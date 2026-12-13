@@ -27,6 +27,12 @@ struct HeadingPose {
 using HeadingPoses = std::array<HeadingPose, 400>;
 inline constexpr double object_exclusion_radius_m = 0.55;
 
+// Previous wall normal and dead-reckoned pool centre in the new sonar frame.
+struct WallPrediction {
+    double angle_rad{};
+    PointXY center{};
+};
+
 struct InferenceOptions {
     const HeadingPoses *heading_poses{};
     // Apparent-range extent c*transmit_duration/2, in metres. Peak clusters use
@@ -45,6 +51,7 @@ struct InferenceOptions {
     std::array<double, 2> pool_size_m{};
     // Optional sonar-local masks for wall fitting only. Object detection still sees all peaks.
     std::vector<PointXY> tracked_objects;
+    std::optional<WallPrediction> prediction;
     // Changes filtering/evidence settings only; acquisition widths/ranges are preserved.
     void set_strength(FilterStrength strength);
 };
@@ -117,7 +124,13 @@ void update_object_tracks(std::vector<ObjectTrack> &tracks,
                           const std::vector<TrackObservation> &observations,
                           PointXY view_xy_m, bool registered = true, double range_m = 50);
 
+struct InferenceTiming {
+    double shared_ms{}; // Validation, storage and common range peaks.
+    double objects_ms{}; // Additional extraction after the wall fit.
+};
+
 struct PoolEstimate {
+    bool incremental{};
     PoolInferenceStatus status{PoolInferenceStatus::Insufficient};
     bool held_walls{};
     std::vector<EstimatedWall> walls;
@@ -150,7 +163,8 @@ void retain_previous_walls(PoolEstimate &current, const PoolEstimate &previous,
  * near walls inside minimum range and coherent rectangular ghosts remain ambiguous.
  * Malformed/non-finite/negative input or invalid options throw std::invalid_argument.
  */
-PoolEstimate infer_pool(const ScanProfiles &profiles, const InferenceOptions &options = {});
+PoolEstimate infer_pool(const ScanProfiles &profiles, const InferenceOptions &options = {},
+                        InferenceTiming *timing = nullptr);
 std::vector<EstimatedObject> infer_sector_objects(const ScanProfiles &profiles,
     const PoolEstimate &broad_estimate, const InferenceOptions &options,
     const ScanProfiles *contour_profiles = nullptr);

@@ -45,7 +45,7 @@ The numerical API lives in [simulator.hpp](../include/sonar/simulator.hpp), with
 
 ## Numerical implementation
 
-The following steps refer to [simulator.cpp](../src/simulator.cpp). Distances are in metres, times are in seconds, and energy values are relative. The model traces straight segments in homogeneous water and integrates the energy of accepted echoes into bins.
+The following steps refer to [simulator.cpp](../src/simulator.cpp). Distances are in metres, times are in seconds, and energy values are relative. The model traces straight segments within each constant-speed region and integrates the energy of accepted echoes into bins.
 
 ### Sample the transmit fan
 
@@ -103,7 +103,13 @@ At each outward wall contact, `diffuse_connections` also tries a direct route to
 
 With `edge_diffraction=1`, a blocked direct diffuse connection can use one extra contact. `edge_return` finds the first blocker from the receiver and tries edges of a box, plate or prism. It keeps the shortest eligible detour with both legs clear and a valid arrival direction. The exported kind is `edge_diffraction`. The detour affects delay, spreading and absorption.
 
-The loss model uses excess distance and wavelength in an adaptation of the [ITU-R P.526 knife-edge fit](https://www.itu.int/dms_pubrec/itu-r/rec/p/R-REC-P.526-16-202511-I%21%21PDF-E.pdf#page=22) from radio propagation. This heuristic lacks acoustic calibration. It omits outgoing diffraction, curved edges and phase interference. Sound speed is constant, so the ray model has no refraction.
+The loss model uses excess distance and wavelength in an adaptation of the [ITU-R P.526 knife-edge fit](https://www.itu.int/dms_pubrec/itu-r/rec/p/R-REC-P.526-16-202511-I%21%21PDF-E.pdf#page=22) from radio propagation. This heuristic lacks acoustic calibration. It omits outgoing diffraction, curved edges and phase interference. Bulk sound speed is constant. The optional local layer below applies to a separate class of returns.
+
+### Local refraction
+
+The optional layer replaces the direct diffuse connection to a sampled object patch. The original straight ray selects the patch. Hold both endpoints fixed and approximate the water interface by a plane parallel to the local tangent, 10 cm out or half the normal separation if closer. Bisection finds the crossing where the sine of incidence divided by speed agrees on both sides. The return retraces the bent path. Check both segments for occlusion and reevaluate the beam weighting. The interface adds vertices but no reflecting contacts.
+
+For outer and inner one-way lengths $a,b$ in metres and speeds $c,c+\Delta c$ in m/s the delay is $2(a/c+b/(c+\Delta c))$. The receiver still uses $ct/2$ for apparent range. Exported geometric length remains $2(a+b)$. This model omits interface losses, focusing, new targets revealed by bending, refraction of specular and multipath returns, and a global speed field. The Wavefront overlay uses the bulk speed.
 
 ### Weight accepted paths
 
@@ -130,7 +136,7 @@ A diffuse return uses $R(1-S)B$ in roughness mode, where $B$ is the configured b
 
 ### Integrate arrivals into range bins
 
-`accumulate_profile` places echo energy $I$ from apparent range $r=L/2$ into bins of width $\Delta r$. The arrival must be in the receiver window $[0.75\,\mathrm m,R_{\max})$. For zero-based bin $k$ and rectangular pulse width $w=c\tau/2$, the contribution is
+`accumulate_profile` places echo energy $I$ from apparent range $r=ct/2$ into bins of width $\Delta r$. The arrival must be in the receiver window $[0.75\,\mathrm m,R_{\max})$. For zero-based bin $k$ and rectangular pulse width $w=c\tau/2$, the contribution is
 
 $$
 \ell_k = \max\!\left(
@@ -216,7 +222,26 @@ Compare motion plots the same samples twice. For a measured range, the corrected
 
 Timed routes start with a stationary calibration. A coarse 100- or 200-ping attempt can retry with 400. Scripted movement supplies poses. Estimated steering uses fixes and commanded motion between them. Motion bias perturbs simulated movement. A predicted position and a fresh sonar fix have different evidential value.
 
+### Sector history
+
+When switching from a full scan to partial coverage, the corrected panel can retain the preceding scan. Each missing bearing stores at most one profile and its pose. The viewer transforms old origins and bearings using simulated planar displacement and yaw. Newer observations take precedence in overlapping projected cells, including measured zeros. Display brightness decays by acquisition count and expires after eight updates. A stationary replay does not age the data. Setup changes reset history. Raw headings, inference, tracking and scores never read the history buffer. Pose errors on hardware and moving objects can leave stale outlines.
+
 ### Estimate walls and sonar position
+
+**Playback settings → Incremental fit** starts subsequent route and manual
+move updates from the last complete, accepted wall orientation, rotated by
+the yaw change. The local search scores nine angles over ±1° in 0.25°
+steps. Current peaks determine all wall distances. A solution at the search
+boundary, a missing pair or a centre inconsistent with predicted displacement
+triggers the original full orientation search. Both searches reuse the peaks
+from the current input. The viewer also gates the final result against motion
+before it can update the position anchor. Live CSV rows separate
+`incremental_enabled` from `incremental_used`.
+
+This optimization reuses orientation across acquisitions. The viewer still
+processes each new scan window as a batch. Only the headless rolling benchmark
+feeds a window every 20 pings. Consecutive windows overlap and their errors
+are correlated. The motion input is simulated, with no measured DVL or IMU.
 
 [Pool inference](../visualization/inference.cpp) sums the channels and projects up to 24 strong peaks per heading into the sonar-local XY plane. It searches orientations for support across several headings for four orthogonal or opposing wall normals, then refines the most supported orientation and keeps wall sections with enough evidence. The viewer also supplies the configured pool length and width. These dimensions
 constrain the sum of opposing wall distances during candidate selection and
@@ -280,4 +305,4 @@ Both lists use the same one-to-one rule. Form all pairs within 1 m of an object'
 
 [Wavefront](../visualization/wavefront.cpp) folds one-way propagation analytically in an empty pool. With solids it follows shared collision queries. Mesh links check branch compatibility and line of sight. Each emission retains its launch direction, scene geometry and age while the head turns. Green diffuse samples illustrate possible scattering directions. Their count is independent of the number of received echoes.
 
-Ray paths instead follows the stored vertices of accepted routes, timed by cumulative length. The outbound and return legs may have different lengths. The purple marker uses half the total length along the transmitting bearing. Playback stretches physical time for inspection. The [paired views](sonar-theory.md#read-a-scan) illustrate why a front, an echo and a displayed pixel can look different.
+Ray paths instead follows the stored vertices of accepted routes, timed by cumulative length. The outbound and return legs may have different lengths. The purple marker uses apparent range along the transmitting bearing. Playback stretches physical time for inspection. The [paired views](sonar-theory.md#read-a-scan) illustrate why a front, an echo and a displayed pixel can look different.

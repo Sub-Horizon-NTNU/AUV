@@ -21,9 +21,10 @@ namespace viewer {
 enum class Projection { Perspective, Top, Side };
 enum class Channel { Combined, Direct, Multipath, Volume };
 enum class NoiseFilter { Off, Light, Strong };
+enum class Palette { Classic, Monochrome, Grayscale };
 double display_noise_cutoff(const std::vector<sonar::RangeBin> &profile, NoiseFilter filter);
 enum class RoutePattern { Ellipse, FigureEight, WallPass, Zigzag, ObjectOrbit };
-enum class SettingsTab { Pool, Scattering, Current, Receiver, ObjectFilter, Saved };
+enum class SettingsTab { Pool, Scattering, Current, Receiver, ObjectFilter, Saved, Vehicle };
 enum class TransportTab { Play, Settings, Coords };
 enum class RouteControl { Scripted, Estimated };
 std::filesystem::path setup_directory();
@@ -39,6 +40,7 @@ struct EmittedFront {
 struct WallTrackingPrior {
     PointXY predicted_center;
     std::vector<PointXY> objects_local;
+    std::optional<WallPrediction> prediction;
 };
 
 struct SectorRescan {
@@ -51,6 +53,12 @@ struct SweepCapture {
     HeadingPoses poses;
     unsigned headings{};
     double window_seconds{};
+};
+
+struct PastPing {
+    std::vector<sonar::RangeBin> samples;
+    HeadingPose pose;
+    unsigned age{};
 };
 
 struct PreciseObjectFix {
@@ -149,6 +157,9 @@ struct Model {
     sonar::Config draft;
     sonar::Ping ping;
     std::array<std::vector<sonar::RangeBin>, 400> scan;
+    // Display only. One original profile per missing heading, in the latest frame.
+    std::vector<PastPing> history;
+    bool show_history{true};
     std::vector<sonar::Vec3> particles;
     double scan_reference{}; // Strongest combined range bin over all 400 stationary angles.
     unsigned scan_revision{};
@@ -200,6 +211,8 @@ struct Model {
     RoutePattern route_pattern{RoutePattern::Ellipse};
     RouteControl route_control{RouteControl::Scripted};
     bool route_motion_bias{};
+    bool incremental_walls{true};
+    void toggle_incremental_walls();
     std::deque<NavigationSample> navigation_trail;
     double route_worst_error_m{};
     unsigned orbit_object{1};
@@ -216,6 +229,10 @@ struct Model {
     bool compare_motion{};
     Channel channel{Channel::Combined};
     NoiseFilter noise_filter{NoiseFilter::Off};
+    Palette palette{Palette::Classic};
+    bool show_legend{true};
+    bool inspect_pixels{true};
+    bool vehicle_camera{};
     double gain_db{};
     double dynamic_range_db{80};
     SettingsTab settings_tab{SettingsTab::Pool};
@@ -352,9 +369,11 @@ struct Model {
     // Never reset while running on a UI path. The future may join during Model destruction.
     std::future<ScanSnapshot> route_future;
     void invalidate_route_work();
+    bool apply_scan(const sonar::Config &candidate, unsigned angle, bool keep_history);
     void install_snapshot(ScanSnapshot snapshot, bool preserve_playback,
                           bool keep_tracking = false,
-                          const std::optional<NavigationStep> &navigation = std::nullopt);
+                          const std::optional<NavigationStep> &navigation = std::nullopt,
+                          bool keep_history = true);
     std::optional<PointXY> predicted_pool_center(const sonar::Config &next,
         std::optional<sonar::Vec3> command_position = std::nullopt) const;
     std::optional<WallTrackingPrior> wall_prior(const sonar::Config &next,

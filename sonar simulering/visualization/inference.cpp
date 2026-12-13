@@ -1,7 +1,9 @@
 #include "inference.hpp"
+#include "pool_coordinates.hpp"
 
 #include <algorithm>
 #include <bitset>
+#include <chrono>
 #include <cmath>
 #include <deque>
 #include <functional>
@@ -1292,7 +1294,11 @@ std::vector<EstimatedObject> infer_sector_objects(const ScanProfiles &profiles,
                          : std::vector<EstimatedObject>{};
 }
 
-PoolEstimate infer_pool(const ScanProfiles &profiles, const InferenceOptions &options) {
+PoolEstimate infer_pool(const ScanProfiles &profiles, const InferenceOptions &options,
+                        InferenceTiming *timing) {
+    using Clock = std::chrono::steady_clock;
+    using Ms = std::chrono::duration<double, std::milli>;
+    const auto start = timing ? Clock::now() : Clock::time_point{};
     validate_options(options);
     PoolEstimate result;
     result.predicted_range_m.fill(std::numeric_limits<double>::quiet_NaN());
@@ -1301,6 +1307,16 @@ PoolEstimate infer_pool(const ScanProfiles &profiles, const InferenceOptions &op
     }
     double range = 0;
     const auto observations = peak_points(profiles, options, result.bin_width_m, range);
+    if (timing) timing->shared_ms = Ms(Clock::now() - start).count();
+    const auto detect = [&](bool fit) {
+        const auto begin = timing ? Clock::now() : Clock::time_point{};
+        if (fit) {
+            result.objects = estimate_objects(profiles, observations, result, options);
+        } else if (uses_contours(options.object_evidence)) {
+            result.objects = contour_objects(profiles, result, options);
+        }
+        if (timing) timing->objects_ms = Ms(Clock::now() - begin).count();
+    };
     std::vector<Point> masked;
     if (!options.tracked_objects.empty()) {
         masked.reserve(observations.size());
@@ -1319,9 +1335,7 @@ PoolEstimate infer_pool(const ScanProfiles &profiles, const InferenceOptions &op
     result.range_uncertainty_m = result.bin_width_m + options.pulse_width_m;
     result.message = "Insufficient cross-angle wall evidence; no pool inferred.";
     if (points.size() < options.minimum_support_angles) {
-        if (uses_contours(options.object_evidence)) {
-            result.objects = contour_objects(profiles, result, options);
-        }
+        detect(false);
         return result;
     }
     const double tolerance = std::max(0.04, 2 * result.bin_width_m);
@@ -1330,60 +1344,70 @@ PoolEstimate infer_pool(const ScanProfiles &profiles, const InferenceOptions &op
     for (const auto &point : points) {
         fit_range = std::max(fit_range, std::hypot(point.x, point.y));
     }
-    Orientation best;
-    for (unsigned degree = 0; degree < 90; ++degree) {
-        const auto candidate =
-            evaluate_orientation(points, degree * radians, fit_range, tolerance, pair_tolerance, options);
-        if (candidate.score > best.score) {
-            best = candidate;
+    const auto search = [&](const WallPrediction *hint) {
+        Orientation best;
+        const auto consider = [&](double angle) {
+            const auto candidate = evaluate_orientation(points, angle, fit_range, tolerance,
+                                                          pair_tolerance, options);
+            if (candidate.score > best.score) best = candidate;
+        };
+        if (hint) {
+            // A local update still measures all offsets from fresh peaks.
+            for (int q = -4; q <= 4; ++q) consider(hint->angle_rad + q * radians / 4);
+            if (best.score <= 0 || std::abs(best.angle_rad - hint->angle_rad) >= 0.99 * radians)
+                return false;
+        } else {
+            for (unsigned degree = 0; degree < 90; ++degree) consider(degree * radians);
+            const double coarse = best.angle_rad;
+            for (int q = -4; q <= 4; ++q) consider(coarse + q * radians / 4);
         }
-    }
-    const double coarse = best.angle_rad;
-    for (int quarter = -4; quarter <= 4; ++quarter) {
-        const auto candidate =
-            evaluate_orientation(points, coarse + quarter * radians / 4, fit_range, tolerance, pair_tolerance, options);
-        if (candidate.score > best.score) {
-            best = candidate;
-        }
-    }
-    std::array<std::optional<EstimatedWall>, 4> refined;
-    for (unsigned side = 0; side < 4; ++side) {
-        if (!best.planes[side].supported) {
-            continue;
-        }
-        const double direction = best.angle_rad + (side / 2) * pi / 2 + (side % 2) * pi;
-        auto wall = refine_wall(points, std::cos(direction), std::sin(direction),
-                                best.planes[side].offset, tolerance, options);
-        if (wall.support_angles >= options.minimum_support_angles &&
-            wall.longest_run_angles >= options.minimum_consecutive_angles &&
-            !wall.segments.empty()) {
-            refined[side] = std::move(wall);
-        }
-    }
-    if (options.pool_size_m[0] > 0) {
-        // Keep a pair only if the refined offsets still match its selected dimension.
-        for (unsigned side : {0U, 2U}) {
-            const double fitted_span = best.planes[side].offset + best.planes[side + 1].offset;
-            const auto &sizes = options.pool_size_m;
-            const double expected = std::abs(fitted_span - sizes[0]) <= std::abs(fitted_span - sizes[1])
-                                        ? sizes[0] : sizes[1];
-            if (!refined[side] || !refined[side + 1] ||
-                std::abs(refined[side]->offset_m + refined[side + 1]->offset_m - expected) >
-                    pair_tolerance) {
-                refined[side].reset();
-                refined[side + 1].reset();
+        std::array<std::optional<EstimatedWall>, 4> refined;
+        for (unsigned side = 0; side < 4; ++side) {
+            if (!best.planes[side].supported) {
+                continue;
+            }
+            const double direction = best.angle_rad + (side / 2) * pi / 2 + (side % 2) * pi;
+            auto wall = refine_wall(points, std::cos(direction), std::sin(direction),
+                                    best.planes[side].offset, tolerance, options);
+            if (wall.support_angles >= options.minimum_support_angles &&
+                wall.longest_run_angles >= options.minimum_consecutive_angles &&
+                !wall.segments.empty()) {
+                refined[side] = std::move(wall);
             }
         }
-    }
-    for (auto &wall : refined) {
-        if (wall) {
-            result.walls.push_back(std::move(*wall));
+        if (options.pool_size_m[0] > 0) {
+            // Keep a pair only if the refined offsets still match its selected dimension.
+            for (unsigned side : {0U, 2U}) {
+                const double fitted_span = best.planes[side].offset + best.planes[side + 1].offset;
+                const auto &sizes = options.pool_size_m;
+                const double expected = std::abs(fitted_span - sizes[0]) <= std::abs(fitted_span - sizes[1])
+                                            ? sizes[0] : sizes[1];
+                if (!refined[side] || !refined[side + 1] ||
+                    std::abs(refined[side]->offset_m + refined[side + 1]->offset_m - expected) >
+                        pair_tolerance) {
+                    refined[side].reset();
+                    refined[side + 1].reset();
+                }
+            }
         }
+        for (auto &wall : refined) {
+            if (wall) {
+                result.walls.push_back(std::move(*wall));
+            }
+        }
+        if (!hint) return true;
+        const auto center = pool_coordinates(result).center_xy_m;
+        return center && consistent_position(result, *center, hint->center);
+    };
+    if (options.prediction && options.pool_size_m[0] > 0 &&
+        std::isfinite(options.prediction->angle_rad) && search(&*options.prediction)) {
+        result.incremental = true;
+    } else {
+        result.walls.clear();
+        search(nullptr);
     }
     if (result.walls.empty()) {
-        if (uses_contours(options.object_evidence)) {
-            result.objects = contour_objects(profiles, result, options);
-        }
+        detect(false);
         return result;
     }
     result.status = result.walls.size() == 4 ? PoolInferenceStatus::SupportedRectangle
@@ -1393,7 +1417,7 @@ PoolEstimate infer_pool(const ScanProfiles &profiles, const InferenceOptions &op
                            "estimate, not truth."
                          : "Partial rectangular-pool evidence; unsupported walls omitted.";
     retain_wall_echoes(profiles, options, range, result);
-    result.objects = estimate_objects(profiles, observations, result, options);
+    detect(true);
     return result;
 }
 

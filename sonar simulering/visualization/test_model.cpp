@@ -153,6 +153,9 @@ void timed_route_calibrates_before_moving() {
     viewer::Model model({});
     model.set_route_control(viewer::RouteControl::Estimated);
     model.set_sweep_coverage(25);
+    check(model.history.size() == 400 && !model.history[1].samples.empty() &&
+          model.history[399].samples.empty() && model.history[1].age == 1,
+          "only missing bearings retain the preceding full scan");
     check(model.sweep && model.sweep->headings == 100 && model.scan[399].size() > 0 &&
               model.scan[1].empty() && model.sweep->poses[399].time_s < 0,
           "a partial sweep uses 100 consecutive timestamps and wraps through heading zero");
@@ -178,6 +181,17 @@ void timed_route_calibrates_before_moving() {
     finish_route_job(model);
     check(model.sweep && model.sweep->headings > 0 && model.sweep->headings <= 100,
           "the route returns to the selected partial coverage after calibration");
+    unsigned retained = 0;
+    for (unsigned h = 0; h < model.history.size(); ++h) {
+        const auto &past = model.history[h];
+        if (past.samples.empty()) continue;
+        ++retained;
+        check(h % 2 == 0 && model.scan[h].empty() &&
+              std::abs(past.pose.origin[0] + model.config.pose.position_m.x - origin.x) < 1e-8 &&
+              std::abs(past.pose.origin[1] + model.config.pose.position_m.y - origin.y) < 1e-8,
+              "history reprojects calibration bearings outside the fresh sector");
+    }
+    check(retained >= 150, "a quarter turn replaces at most 50 of the 200 calibration pings");
 
     viewer::Model scripted({});
     auto absorbing = scripted.config;

@@ -14,18 +14,22 @@ struct SonarTexture {
     Texture2D texture{};
     Shader shader{};
     int footprint_location{-1};
+    int palette_location{-1};
     unsigned revision{};
     unsigned estimate_revision{};
     Channel channel{Channel::Combined};
     SonarImageMode mode{SonarImageMode::Display};
     bool estimated_pool{};
     bool stacked{};
+    bool history{};
     bool inverted{};
     NoiseFilter noise_filter{NoiseFilter::Off};
     double gain_db{};
     double dynamic_range_db{};
     // One byte per range sample, with a row per heading.
     std::vector<unsigned char> levels;
+    // Original ping/bin for each reprojected cell. Empty for native polar images.
+    std::vector<int> sources;
 };
 struct CameraInput {
     bool dragging{};

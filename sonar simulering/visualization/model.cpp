@@ -41,8 +41,9 @@ InferenceOptions inference_options(const sonar::Config &config, FilterStrength s
 PoolEstimate fit_pool(const ScanProfiles &profiles, const sonar::Config &config,
                       FilterStrength strength, ObjectEvidence evidence,
                       const std::vector<PointXY> &tracked = {}, const HeadingPoses *poses = nullptr,
-                      unsigned heading_step = 1) {
+                      unsigned heading_step = 1, std::optional<WallPrediction> prediction = {}) {
     auto options = inference_options(config, strength, evidence, heading_step);
+    options.prediction = prediction;
     options.tracked_objects = tracked;
     options.heading_poses = poses;
     return infer_pool(profiles, options);
@@ -61,6 +62,8 @@ bool receiver_changed_at_same_pose(const sonar::Config &old, const sonar::Config
            old.moving_obstacle_count == next.moving_obstacle_count &&
            old.obstacle_seed == next.obstacle_seed && old.obstacle_time_s == next.obstacle_time_s &&
            old.varied_obstacles == next.varied_obstacles &&
+           old.auv_body == next.auv_body && old.mount_height_m == next.mount_height_m &&
+           a.layer_speed_delta_m_s == b.layer_speed_delta_m_s &&
            old.pool_fixture == next.pool_fixture && old.fixture_reflection == next.fixture_reflection &&
            !a.receiver_span_db && !b.receiver_span_db && a.edge_diffraction == b.edge_diffraction &&
            a.beam_taper == b.beam_taper &&
@@ -78,10 +81,6 @@ PointXY rotate_xy(PointXY point, double degrees) {
     const double a = degrees * radians;
     const double c = std::cos(a), t = std::sin(a);
     return {c * point[0] - t * point[1], t * point[0] + c * point[1]};
-}
-
-double position_tolerance(const PoolEstimate &estimate) {
-    return std::max(0.35, 6 * estimate.range_uncertainty_m);
 }
 
 void update_test_summary(LiveTest &test, bool rejected,
@@ -326,7 +325,8 @@ ScanSnapshot build_scan_snapshot(sonar::Config config, unsigned angle, FilterStr
         }
     }
     const auto *poses = snapshot.sweep && compensate_motion ? &snapshot.sweep->poses : nullptr;
-    auto fitted = fit_pool(profiles, snapshot.config, strength, evidence, {}, poses, snapshot.stationary_step);
+    auto fitted = fit_pool(profiles, snapshot.config, strength, evidence, {}, poses, snapshot.stationary_step,
+                           prior ? prior->prediction : std::nullopt);
     if (prior && !prior->objects_local.empty()) {
         const auto baseline = pool_coordinates(fitted).center_xy_m;
         const double tolerance = position_tolerance(fitted);
@@ -400,15 +400,20 @@ std::optional<PointXY> Model::predicted_pool_center(const sonar::Config &next,
 
 std::optional<WallTrackingPrior> Model::wall_prior(const sonar::Config &next,
                                                   std::optional<sonar::Vec3> command_position) const {
-    // Shadow evidence is experimental. Keep it out of wall-fit feedback while evaluating it.
-    if (object_evidence != ObjectEvidence::Echo) {
-        return std::nullopt;
-    }
     const auto center = predicted_pool_center(next, command_position);
     if (!center) {
         return std::nullopt;
     }
-    WallTrackingPrior prior{*center, {}};
+    WallTrackingPrior prior{*center, {}, {}};
+    if (incremental_walls && !estimate_rejected && !estimate.held_walls &&
+        estimate.status == PoolInferenceStatus::SupportedRectangle && estimate.walls.size() == 4) {
+        const auto &wall = estimate.walls.front();
+        const double turn = (config.pose.yaw_deg - next.pose.yaw_deg) * (3.14159265358979323846 / 180);
+        prior.prediction = WallPrediction{std::atan2(wall.normal_y, wall.normal_x) + turn, *center};
+    }
+    // Shadow and contour evidence never mask wall peaks.
+    if (object_evidence != ObjectEvidence::Echo)
+        return prior.prediction ? std::optional{prior} : std::nullopt;
     constexpr double wall_margin = object_exclusion_radius_m + 0.35;
     for (const auto &track : object_tracks) {
         const auto &p = track.center_xy_m;
@@ -420,7 +425,12 @@ std::optional<WallTrackingPrior> Model::wall_prior(const sonar::Config &next,
         const auto local = rotate_xy(p, -next.pose.yaw_deg);
         prior.objects_local.push_back({(*center)[0] + local[0], (*center)[1] + local[1]});
     }
-    return prior.objects_local.empty() ? std::nullopt : std::optional{std::move(prior)};
+    return prior.objects_local.empty() && !prior.prediction ? std::nullopt : std::optional{std::move(prior)};
+}
+
+void Model::toggle_incremental_walls() {
+    incremental_walls = !incremental_walls;
+    invalidate_route_work();
 }
 
 void Model::set_object_threshold(double threshold) {
@@ -560,7 +570,7 @@ void Model::refresh_accuracy(bool count_sample) {
 }
 
 void Model::install_snapshot(ScanSnapshot snapshot, bool preserve_playback, bool keep_tracking,
-                             const std::optional<NavigationStep> &navigation) {
+                             const std::optional<NavigationStep> &navigation, bool keep_history) {
     const double saved_progress = progress;
     const bool saved_playing = playing;
     const auto *previous = echo();
@@ -577,6 +587,33 @@ void Model::install_snapshot(ScanSnapshot snapshot, bool preserve_playback, bool
         snapshot.wavefront = make_wavefront(snapshot.ping.profile.empty() ? snapshot.config : pose, ping.angle_grad);
     }
     const auto displacement = snapshot.config.pose.position_m - config.pose.position_m;
+    // Retain measurements only across continuous captures, never across a new setup.
+    // Transform the ping origins instead of resampling an already projected bitmap.
+    if (snapshot.sweep && sweep_coverage < 100 && keep_history && scan_revision) {
+        history.resize(scan.size());
+        const double turn = config.pose.yaw_deg - snapshot.config.pose.yaw_deg;
+        const auto shift = rotate_xy({displacement.x, displacement.y}, -snapshot.config.pose.yaw_deg);
+        for (unsigned h = 0; h < scan.size(); ++h) {
+            auto &past = history[h];
+            if (!snapshot.profiles[h].empty()) {
+                past = {};
+                continue;
+            }
+            if (!scan[h].empty()) {
+                past = {std::move(scan[h]), sweep ? sweep->poses[h] : HeadingPose{}, 0};
+            }
+            if (past.samples.empty()) continue;
+            if (++past.age > 8) {
+                past = {};
+                continue;
+            }
+            const auto origin = rotate_xy(past.pose.origin, turn);
+            past.pose.origin = {origin[0] - shift[0], origin[1] - shift[1]};
+            past.pose.yaw_deg += turn;
+        }
+    } else {
+        history.clear();
+    }
     precise_fix.reset();
     const bool new_observation = scan_revision == 0 || (!keep_tracking && !preserve_playback) ||
         sonar::length(displacement) >= 0.01 ||
@@ -622,7 +659,7 @@ void Model::install_snapshot(ScanSnapshot snapshot, bool preserve_playback, bool
         ? std::optional{route_command_position} : std::nullopt;
     const auto prediction = predicted_pool_center(config, command_position);
     if (center && prediction) {
-        estimate_rejected = point_distance(*center, *prediction) > position_tolerance(estimate);
+        estimate_rejected = !consistent_position(estimate, *center, *prediction);
     }
     if (estimate_rejected) {
         estimate.walls.clear();
@@ -758,7 +795,8 @@ void Model::start_live_test(const std::filesystem::path &directory) {
                        "navigation_y_m,route_error_m,navigation_fresh_fix,route_approach,"
                        "short_rescan,sector_headings,sector_pulse_us,broad_pulse_us,"
                        "sweep_coverage_percent,captured_headings,sweep_window_s,obstacle_layout,"
-                       "pool_fixture,beam_taper,surface_roughness_m,receiver_floor,receiver_span_db,edge_diffraction\n";
+                       "pool_fixture,beam_taper,surface_roughness_m,receiver_floor,receiver_span_db,edge_diffraction,"
+                       "auv_body,mount_height_m,layer_speed_delta_m_s,incremental_enabled,incremental_used\n";
         record_test_sample();
     } catch (const std::exception &failure) {
         live_test.error = failure.what();
@@ -921,7 +959,9 @@ void Model::record_test_sample() {
                 << (sweep ? sweep->window_seconds : 0) << ',' << config.varied_obstacles << ','
                 << config.pool_fixture << ',' << receiver.beam_taper << ','
                 << receiver.surface_roughness_m << ',' << receiver.receiver_floor << ','
-                << receiver.receiver_span_db << ',' << receiver.edge_diffraction << '\n';
+                << receiver.receiver_span_db << ',' << receiver.edge_diffraction << ','
+                << config.auv_body << ',' << config.mount_height_m << ',' << receiver.layer_speed_delta_m_s
+                << ',' << incremental_walls << ',' << estimate.incremental << '\n';
     test_output.flush();
     if (!test_output) {
         live_test.error = "Local test write failed; recording stopped.";
@@ -937,6 +977,10 @@ void Model::record_test_sample() {
 }
 
 bool Model::apply(const sonar::Config &candidate, unsigned angle) {
+    return apply_scan(candidate, angle, false);
+}
+
+bool Model::apply_scan(const sonar::Config &candidate, unsigned angle, bool keep_history) {
     const bool resume_route = route_playing || route_calibrating;
     const bool resume_pulse = playing;
     const bool same_navigation_frame = route_control == RouteControl::Estimated &&
@@ -961,7 +1005,7 @@ bool Model::apply(const sonar::Config &candidate, unsigned angle) {
             }
         }
         set_route_playing(false);
-        install_snapshot(std::move(snapshot), false, receiver_changed);
+        install_snapshot(std::move(snapshot), false, receiver_changed, std::nullopt, keep_history);
         playing = resume_pulse;
         if (previous_navigation && !pool_coordinates(estimate).center_xy_m) {
             position_anchor = PositionAnchor{*previous_navigation, config.pose.position_m,
@@ -997,9 +1041,8 @@ bool Model::move_stationary(sonar::Vec3 position) {
                                             wall_prior(candidate), 0, object_evidence, short_rescan, sweep_coverage);
         install_snapshot(std::move(snapshot), false, true);
         set_scan_playing(false);
-        status =
-            estimate_rejected ? estimate.message
-                              : "Stationary sonar moved; all 400 angles recalculated.";
+        status = estimate_rejected ? estimate.message : sweep ? "Sonar moved. Sector updated."
+                                                             : "Stationary sonar moved. Full scan updated.";
         return true;
     } catch (const std::exception &failure) {
         error = true;
@@ -1133,7 +1176,7 @@ bool Model::load_setup(const std::filesystem::path &path) {
         loop_playback = options.loop;
         transport_fade = options.fade;
         move_sonar_mode = position_dragging = false;
-        install_snapshot(std::move(snapshot), false);
+        install_snapshot(std::move(snapshot), false, false, std::nullopt, false);
         status = "Loaded setup: " + path.stem().string();
         return true;
     } catch (const std::exception &failure) {
@@ -1227,7 +1270,7 @@ void Model::set_sweep_coverage(unsigned percent) {
         return;
     }
     sweep_coverage = std::min(percent, 100U);
-    if (!apply(config, ping.angle_grad)) {
+    if (!apply_scan(config, ping.angle_grad, true)) {
         sweep_coverage = previous;
     }
 }
@@ -2215,11 +2258,14 @@ const sonar::Echo *Model::echo() const {
 }
 
 sonar::Vec3 path_position(const sonar::Echo &echo, double fraction) {
-    double remaining = echo.total_path_m * std::clamp(fraction, 0.0, 1.0);
+    const bool bent = echo.return_kind == sonar::ReturnKind::Refracted;
+    double remaining = (bent ? 2 * echo.apparent_range_m : echo.total_path_m) *
+                       std::clamp(fraction, 0.0, 1.0);
     for (std::size_t index = 1; index < echo.path.size(); ++index) {
         const auto start = echo.path[index - 1].position_m;
         const auto delta = echo.path[index].position_m - start;
-        const double segment = sonar::length(delta);
+        const double segment = sonar::length(delta) /
+            (bent && (index == 2 || index == 3) ? echo.layer_speed_ratio : 1.0);
         if (remaining <= segment && segment > 0.0) {
             return start + delta * (remaining / segment);
         }
@@ -2244,9 +2290,13 @@ std::string contacts(const sonar::Echo &echo, const sonar::Config &config) {
             result += " > ";
         }
         bool first = true;
+        if (echo.path[vertex].layer_boundary) {
+            result += "water layer";
+            continue;
+        }
         if (echo.path[vertex].obstacle_id) {
             const auto id = echo.path[vertex].obstacle_id;
-            result += id > config.obstacle_count ? "Fixture: "
+            result += sonar::is_hull(config, id) ? "AUV: " : id > config.obstacle_count ? "Fixture: "
                                                  : "Object " + std::to_string(id) + ": ";
             if (echo.path[vertex].surface_mask == 0) {
                 result += "reflector";

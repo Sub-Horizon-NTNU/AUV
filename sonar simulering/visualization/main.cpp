@@ -71,6 +71,7 @@ int main(int argc, char **argv) {
         bool history_qa = false;
         bool playback_qa = false;
         bool display_qa = false;
+        bool vehicle_qa = false;
         bool denoise = false;
         bool estimated_qa = false;
         bool coordinates_qa = false;
@@ -148,6 +149,8 @@ int main(int argc, char **argv) {
                 history_qa = true;
             } else if (argument == "--playback") {
                 playback_qa = true;
+            } else if (argument == "--vehicle") {
+                vehicle_qa = pool_controls = true;
             } else if (argument == "--denoise") {
                 denoise = true;
             } else if (argument == "--display") {
@@ -188,7 +191,8 @@ int main(int argc, char **argv) {
                 std::cout
                     << "sonar_viewer [--config FILE] [--wavefront] [--scattering] [--smoke-test] "
                        "[--screenshot FILE.png] [--width N --height N] [--guide] [--scan360] "
-                       "[--align-sonar] [--returns] [--details] [--move-sonar]\n"
+                       "[--align-sonar] [--returns] [--details] [--move-sonar] [--vehicle] "
+                       "[--display] [--denoise] [--sweep-coverage N] [--compare-motion]\n"
                        "Interactive stationary Ping360 model. Illustrative defaults if no config.\n"
                        "Arrows: angle/echo, Space: pause, Escape: close.\n"
                        "Smoke test renders 8 frames then exits. Screenshot is written only when "
@@ -241,6 +245,10 @@ int main(int argc, char **argv) {
                                object_filter_controls || saved_controls) &&
                               !display_qa && !playback_qa;
         model.details_open = details && !model.settings_open && !display_qa && !playback_qa;
+        if (vehicle_qa) {
+            model.settings_tab = viewer::SettingsTab::Vehicle;
+            model.vehicle_camera = true;
+        }
         model.help_open = guide;
         model.test_open = test_panel;
         model.test_percentiles = test_percentiles;

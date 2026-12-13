@@ -10,6 +10,14 @@
 
 namespace viewer {
 
+inline double position_tolerance(const PoolEstimate &estimate) {
+    return std::max(0.35, 6 * estimate.range_uncertainty_m);
+}
+
+inline bool consistent_position(const PoolEstimate &estimate, PointXY center, PointXY predicted) {
+    return std::hypot(center[0] - predicted[0], center[1] - predicted[1]) <= position_tolerance(estimate);
+}
+
 struct AxisPosition {
     std::array<double, 2> axis{};
     double sonar_from_center_m{};

@@ -25,6 +25,20 @@ Steps or a bench can break a wall outline. Reflection controls the energy fracti
 ### Receive range and contacts
 Range sets the listening window. At 50 m and 1200 samples each bin covers about 4.17 cm. Longer range with the same sample count coarsens the bins. Max outward contacts limits all surface contacts in receiver paths and outbound contacts in reciprocal mode. Higher budgets allow longer paths and cost more work.
 
+## AUV
+
+### Top-mounted sonar
+Choose Compact, Twin hull or Tapered, then Apply draft. AUV close-up follows the sonar in 3D. Pool camera restores the full view. The hull stays level and follows position and yaw. White edges mark the hull. The cyan point is the acoustic centre.
+
+### Height above deck
+Lowering the mount lets the deck intercept more downward rays. Try 9 cm and 40 cm at the same heading. Check Side and Wavefront, then compare Profile. A hull echo inside 0.75 m can be blanked while the hull still blocks a more distant return.
+
+### Object refraction
+Add objects and choose receiver paths under Scatter. The speed offset applies to an experimental water layer near object surfaces. Minus bends a direct diffuse path toward the normal inside the layer. Plus bends it away. Click the number to turn the layer off and apply.
+
+### Where to look
+Inspect Ray paths and Details for a refracted object echo. Only direct diffuse object returns use the layer. The diagnostic Wavefront remains straight between contacts. Use Scatter and Diffraction for a different effect around edges.
+
 ## Scatter
 
 ### Surface and RMS roughness
@@ -91,6 +105,9 @@ Record both seeds, pose, water time, layout, pulse width, filter strength and mo
 
 ## Display
 
+### Colour and inspection
+Click the palette to cycle Ping360 Classic, Monochrome and Grayscale. The legend maps displayed levels from 0 to 255. Hover over the image for the contributing ping, range and signal in dB relative to the scan peak. Gain, clipping and filtering can change the colour without changing that signal. Age marks historical samples.
+
 ### Gain and Span
 Gain shifts brightness in decibels. A wider display span brings weaker returns into view. Both use the strongest combined bin as the reference. Keep them fixed for visual comparisons. Receiver span instead controls quantization before estimation.
 
@@ -123,7 +140,7 @@ The viewer takes up to 24 strong peaks per heading. It looks for perpendicular w
 These presets require at least 14, 18 or 26 supporting headings respectively, along with other continuity and strength checks. Relaxed tolerates gaps. Strict can drop distant walls. Changing strength refits cached measurements and resets tracks.
 
 ### Compare motion
-Choose By angle first. The left image plots original bearings. The right projects the same samples into the final ping frame using exact simulated pose offsets. Gaps or overlaps can come from reprojection. Correction removes motion distortion but leaves acoustic ghosts.
+Choose By angle first. The left image plots fresh bearings. The right projects samples into the final ping frame using simulated poses. History retains older bearings for up to eight updates and fades them. Turn it off to compare only fresh samples. Old objects can leave ghosts. History never feeds the estimator.
 
 ## Play and timing
 
@@ -146,6 +163,9 @@ Scripted samples predefined poses. Estimated steering uses sonar fixes and falls
 
 ### Simultaneous and By angle
 Simultaneous uses one pose for the full scan. By angle uses 25 to 100 percent of a turn with changing poses. A partial sweep updates sooner but can miss an opposing wall.
+
+### Incremental fit
+Playback settings toggles Incremental fit and Full fit for the next route or manual move. After a complete fix, the local search tests angles near the previous wall direction. A missing pair or inconsistent position triggers a full search. Estimated pool shows local fit when used.
 
 ### Calibration
 Timed routes start at rest. Calibration selects 400, 200 or 100 headings over a full turn. Fewer headings reduce waiting time but can miss wall support. A failed coarse fix retries at 400. Movement needs a usable position.

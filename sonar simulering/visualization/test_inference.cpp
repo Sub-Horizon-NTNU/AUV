@@ -310,6 +310,19 @@ void known_pool_and_objects() {
     options.pool_size_m = {8, 6};
     const auto estimate = viewer::infer_pool(scan, options);
     check(estimate.walls.size() == 4, "known dimensions preserve the actual rectangular walls");
+    const auto center = viewer::pool_coordinates(estimate).center_xy_m;
+    check(center.has_value(), "reference scan has both axes");
+    options.prediction = viewer::WallPrediction{fixture.rotation_deg * pi / 180, *center};
+    const auto local = viewer::infer_pool(scan, options);
+    check(local.incremental && local.objects.size() == estimate.objects.size(),
+          "consistent prior narrows orientation search and preserves object detection");
+    check_fixture(local, fixture, 0.15);
+    options.prediction->center[0] += 3;
+    const auto retry = viewer::infer_pool(scan, options);
+    check(!retry.incremental && viewer::pool_coordinates(retry).center_xy_m == center,
+          "a wrong prediction triggers full reacquisition without moving measured walls");
+    check(viewer::infer_pool(empty_scan(), options).walls.empty(), "prediction alone never creates walls");
+    options.prediction.reset();
     check(estimate.objects.size() == 1 && estimate.objects[0].support_angles == 7 &&
               std::abs(estimate.objects[0].center_xy_m[0] - 2) < 0.1,
           "an interior candidate can span heading zero; outside ghosts are excluded");

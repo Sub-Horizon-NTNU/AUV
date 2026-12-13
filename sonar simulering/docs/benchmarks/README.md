@@ -1,5 +1,11 @@
 # Pool position estimation benchmark
 
+See [36 m missions](mission.md) for incremental 360° localization at 200 and
+400 pings, stationary corrections and single-scan object detection.
+
+See [CPU time per scan](timing.md) for headless ray tracing, self-localization,
+object detection and tracking across sector sizes and CPU worker counts.
+
 ## Receiver sensitivity, 2026-12-13
 
 The [60 scans](receiver.csv) use Balanced with all three object cues, 400

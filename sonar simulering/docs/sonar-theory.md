@@ -96,7 +96,7 @@ Many delayed contributions can overlap and form a decaying background called rev
 | --- | --- | --- |
 | Reflection | Sound returns from a boundary into the water | Reflected front and possible return routes |
 | Diffuse scattering | A surface redistributes reflected energy across directions | Green direction samples and weighted diffuse returns |
-| Refraction | A change in sound speed bends propagation | No bending within the water. Each segment uses one constant speed |
+| Refraction | A change in sound speed bends propagation | Optional local layer on direct diffuse object echoes. The bulk water is uniform |
 | Diffraction | A wave spreads around an edge into a geometric shadow | Optional single-edge detour on a blocked diffuse return |
 
 ### Refraction separates speed error from path bending
@@ -108,6 +108,8 @@ A uniform speed error is different. If the real round trip to a wall 25 m away t
 ### Why a shadow can contain energy
 
 A finite object blocks some direct paths. Sound can still reach the region behind it around an edge, via another wall, or above or below the object within the vertical fan. The first mechanism is diffraction. The others can fill the shadow even with diffraction disabled. A short wavelength relative to the obstacle generally gives a sharper geometric shadow.
+
+An object by itself does not imply a change in the speed of the surrounding water. **Settings → AUV → Object refraction** tests a hypothetical layer with a different speed. See [DOSITS on refraction](https://dosits.org/science/movement/how-does-sound-move/refraction/) and the [implemented approximation](simulator-system.md#local-refraction).
 
 In Scatter, Diffraction allows a diffuse return blocked on its way home to travel via a visible edge. The longer route arrives later and with reduced weight. It cannot illuminate every shadow. It leaves the outgoing Wavefront unchanged. Inspect the return kind in Details instead. The [system guide](simulator-system.md#decide-whether-an-echo-reaches-the-receiver) gives the limits of this approximation.
 
@@ -222,6 +224,6 @@ As the sonar moves, repeated observations are transformed into pool coordinates.
 | Compare Direct, Multipath and All without moving | Extra outlines in All | Delayed paths share the same range axis as direct echoes |
 | Enable 8-bit trial, then alternate Display noise filter Off and Strong | Background disappears but Coords stays unchanged | Pixel suppression happens after estimation |
 | Play Object orbit with one selected object | Compare centre error and footprint gap from different angles | The bright face can change as the object stays still |
-| Capture By angle and open Compare motion | Walls may straighten while streaks or gaps remain | Reprojection uses simulated motion and cannot recreate missing measurements |
+| Capture By angle and open Compare motion with History off | Walls may straighten while streaks or gaps remain | Reprojection uses simulated motion and cannot recreate missing measurements |
 
 For a reproducible comparison, keep the scene and receiver seeds fixed and change one control at a time. The [receiver benchmark](benchmarks/README.md#receiver-sensitivity-2026-12-13) illustrates why a whole preset can give a different conclusion from changing only the 8-bit stage.

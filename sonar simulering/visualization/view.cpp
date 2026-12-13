@@ -28,6 +28,7 @@ constexpr char sonar_fragment_shader[] = R"glsl(#version 330
 in vec2 fragTexCoord;
 uniform sampler2D texture0;
 uniform int rangeFootprint;
+uniform vec3 stops[6];
 out vec4 finalColor;
 
 void main() {
@@ -50,9 +51,9 @@ void main() {
     for (int i = max(bin - rangeFootprint, 0); i <= last; ++i) {
         level = max(level, texelFetch(texture0, ivec2(i, heading), 0).r);
     }
-    float brightness = round(level * 255.0);
-    finalColor = vec4(floor(brightness / 3.0), brightness,
-                      floor(brightness * 0.9), 255.0) / 255.0;
+    float t = level * 5.0;
+    int k = min(4, int(t));
+    finalColor = vec4(mix(stops[k], stops[k + 1], t - float(k)), 1.0);
 }
 )glsl";
 
@@ -271,12 +272,14 @@ void draw_world3d(const Model &model, RenderTexture2D target, Font font) {
     BeginTextureMode(target);
     ClearBackground(background);
     const auto &pool = model.config.pool;
-    const float marker_scale =
+    const bool closeup = model.vehicle_camera && model.config.auv_body;
+    const float marker_scale = closeup ? 2.0F :
         static_cast<float>(std::max({pool.length_m, pool.width_m, pool.depth_m}));
     // Keep the physical pool legible; apparent echoes may extend beyond the viewport.
     const float extent = marker_scale;
-    const Vector3 center = point({pool.length_m / 2, pool.width_m / 2, pool.depth_m / 2});
     const Vector3 pool_center = point({pool.length_m / 2, pool.width_m / 2, pool.depth_m / 2});
+    const Vector3 center = closeup ? point(model.config.pose.position_m -
+        sonar::Vec3{0,0,model.config.mount_height_m + 0.08}) : pool_center;
     const float azimuth = model.orbit_deg * DEG2RAD;
     const float elevation = model.camera_pitch_deg * DEG2RAD;
     const float distance = extent * 1.55F * model.camera_zoom;
@@ -293,15 +296,17 @@ void draw_world3d(const Model &model, RenderTexture2D target, Font font) {
              static_cast<float>(pool.width_m), Color{30, 49, 64, 255});
     DrawCubeWires(pool_center, static_cast<float>(pool.length_m), static_cast<float>(pool.depth_m),
                   static_cast<float>(pool.width_m), Color{110, 145, 168, 255});
-    if (model.config.obstacle_count > 0 || model.config.pool_fixture > 0) {
+    if (model.config.obstacle_count || model.config.pool_fixture || model.config.auv_body) {
         const auto boxes = sonar::scene_boxes(model.config);
         for (std::size_t index = 0; index < boxes.size(); ++index) {
             const bool fixture = index >= model.config.obstacle_count;
             const auto &box = boxes[index];
             const auto size = point(box.max_m - box.min_m);
             const auto box_center = point((box.min_m + box.max_m) * 0.5);
-            const auto fill = fixture ? Color{44, 82, 91, 255} : Color{70, 56, 84, 255};
-            const auto wire = fixture ? cyan :
+            const bool hull = sonar::is_hull(model.config, static_cast<unsigned>(index + 1));
+            const auto fill = hull ? Color{83, 107, 131, 255} :
+                              fixture ? Color{44, 82, 91, 255} : Color{70, 56, 84, 255};
+            const auto wire = hull ? WHITE : fixture ? cyan :
                 (model.route_pattern == RoutePattern::ObjectOrbit && model.orbit_object == index + 1)
                     ? amber : ghost;
             if (box.shape == sonar::ObstacleShape::Prism) {
@@ -375,7 +380,12 @@ void draw_world3d(const Model &model, RenderTexture2D target, Font font) {
             DrawPoint3D(point(particle), Color{66, 106, 80, 255});
         }
     }
-    DrawSphere(point(model.config.pose.position_m), marker_scale * 0.018F, cyan);
+    if (model.config.auv_body) {
+        auto mount = model.config.pose.position_m;
+        mount.z -= model.config.mount_height_m;
+        DrawCylinderEx(point(mount), point(model.config.pose.position_m), 0.026F, 0.026F, 16, muted);
+    }
+    DrawSphere(point(model.config.pose.position_m), model.config.auv_body ? 0.045F : marker_scale * 0.018F, cyan);
     DrawSphereWires(point(model.config.pose.position_m),
                     static_cast<float>(model.config.settings.receiver_radius_m), 8, 8, green);
     if (const auto *echo = model.echo();
@@ -491,7 +501,7 @@ void draw_world2d(Model &model, Font font, Rectangle world_area) {
         return Vector2{left + (value2d.x - static_cast<float>(xmin)) * scale,
                        bottom - (value2d.y - static_cast<float>(ymin)) * scale};
     };
-    if (model.config.obstacle_count > 0 || model.config.pool_fixture > 0) {
+    if (model.config.obstacle_count || model.config.pool_fixture || model.config.auv_body) {
         const auto boxes = sonar::scene_boxes(model.config);
         for (std::size_t index = 0; index < boxes.size(); ++index) {
             const bool fixture = index >= model.config.obstacle_count;
@@ -502,7 +512,7 @@ void draw_world2d(Model &model, Font font, Rectangle world_area) {
                                 model.orbit_object == index + 1;
             const bool show_id = !fixture && (!model.wavefront_mode || target ||
                                   CheckCollisionPointCircle(GetMousePosition(), center, 10));
-            const auto wire = fixture ? cyan :
+            const auto wire = sonar::is_hull(model.config, static_cast<unsigned>(index+1)) ? WHITE : fixture ? cyan :
                 target ? amber : ghost;
             if (box.shape == sonar::ObstacleShape::Prism) {
                 const sonar::Vec3 up{0, 0, box.max_m.z - box.min_m.z};
@@ -715,7 +725,7 @@ void inspector(Model &model, Vector2 mouse, Font font) {
                                                     : cyan);
         label(font, "Total sound path", 998, 211, 18, muted);
         label(font, number(echo->total_path_m) + " m", 1260, 211, 20);
-        label(font, "Displayed range = path / 2", 998, 241, 18, muted);
+        label(font, "Range = speed x time / 2", 998, 241, 18, muted);
         label(font, number(echo->apparent_range_m) + " m", 1260, 241, 20, ghost);
         label(font, "Return time", 998, 271, 18, muted);
         label(font, number(echo->travel_time_s * 1000) + " ms", 1260, 271, 20);
@@ -741,6 +751,9 @@ void inspector(Model &model, Vector2 mouse, Font font) {
             break;
         case sonar::ReturnKind::Diffracted:
             route_name = "Edge diffraction to RX";
+            break;
+        case sonar::ReturnKind::Refracted:
+            route_name = "Refracted object echo";
             break;
         case sonar::ReturnKind::Volume:
             route_name = "Particle to RX";
@@ -769,9 +782,10 @@ void inspector(Model &model, Vector2 mouse, Font font) {
 void configuration(Model &model, Vector2 mouse, Font font) {
     DrawRectangleRounded({978, 457, 438, 406}, 0.04F, 4, panel);
     constexpr std::array tabs{SettingsTab::Pool, SettingsTab::Scattering, SettingsTab::Current,
-                              SettingsTab::Receiver, SettingsTab::ObjectFilter, SettingsTab::Saved};
-    constexpr std::array names{"Pool", "Scatter", "Current", "Receiver", "Object filter", "Saved"};
-    constexpr std::array widths{49.0F, 62.0F, 62.0F, 67.0F, 95.0F, 55.0F};
+                              SettingsTab::Receiver, SettingsTab::ObjectFilter, SettingsTab::Saved,
+                              SettingsTab::Vehicle};
+    constexpr std::array names{"Pool", "Scatter", "Current", "Receiver", "Object filter", "Saved", "AUV"};
+    constexpr std::array widths{40.0F, 56.0F, 57.0F, 65.0F, 77.0F, 47.0F, 38.0F};
     float tab_x = 998;
     for (std::size_t index = 0; index < tabs.size(); ++index) {
         if (button(font, names[index], {tab_x, 469, widths[index], 32}, mouse,
@@ -857,7 +871,7 @@ void configuration(Model &model, Vector2 mouse, Font font) {
         }
         return;
     }
-    if (model.settings_tab != SettingsTab::Pool) {
+    if (model.settings_tab != SettingsTab::Pool && model.settings_tab != SettingsTab::Vehicle) {
         const char *caption = model.settings_tab == SettingsTab::Scattering
                                   ? "Surface and water scattering"
                               : model.settings_tab == SettingsTab::Current
@@ -865,7 +879,38 @@ void configuration(Model &model, Vector2 mouse, Font font) {
                                   : "Return profile effects";
         label(font, caption, 998, 505, 16, muted);
     }
-    if (model.settings_tab == SettingsTab::Receiver) {
+    if (model.settings_tab == SettingsTab::Vehicle) {
+        auto &draft = model.draft;
+        label(font, "Top-mounted sonar", 998, 518, 19, cyan);
+        if (button(font, model.vehicle_camera ? "Pool camera" : "AUV close-up",
+                   {1222, 508, 170, 31}, mouse, model.vehicle_camera)) {
+            model.vehicle_camera = !model.vehicle_camera;
+            model.projection = Projection::Perspective;
+            model.sonar_aligned = model.move_sonar_mode = false;
+            model.reset_camera();
+        }
+        constexpr std::array bodies{"Off", "Compact", "Twin hull", "Tapered"};
+        for (unsigned i = 0; i < bodies.size(); ++i) {
+            if (button(font, bodies[i], {998 + 100.0F * static_cast<float>(i), 547, 94, 32},
+                       mouse, draft.auv_body == i)) draft.auv_body = i;
+        }
+        label(font, "Height above deck", 998, 600, 18);
+        if (button(font, "-", {1200, 595, 32, 29}, mouse))
+            draft.mount_height_m = std::max(0.06, draft.mount_height_m - 0.01);
+        label(font, number(draft.mount_height_m * 100, 0) + " cm", 1251, 600);
+        if (button(font, "+", {1360, 595, 32, 29}, mouse))
+            draft.mount_height_m = std::min(0.50, draft.mount_height_m + 0.01);
+        label(font, "Object refraction", 998, 654, 19, cyan);
+        auto &delta = draft.settings.layer_speed_delta_m_s;
+        const auto caption = delta == 0 ? std::string("Off") : number(delta,0) + " m/s";
+        if (button(font, "-", {1200, 648, 32, 29}, mouse)) delta = std::max(-60.0, delta - 10);
+        if (button(font, caption.c_str(), {1238, 648, 116, 29}, mouse, delta != 0)) delta = 0;
+        if (button(font, "+", {1360, 648, 32, 29}, mouse)) delta = std::min(60.0, delta + 10);
+        wrapped(font, "Speed change in water near object surfaces. Direct diffuse echoes only. "
+                      "Click the value to reset.", 998, 695, 390, 17, muted);
+        if (draft.settings.return_model != sonar::ReturnModel::ReceiverPaths)
+            label(font, "Requires Scatter > Receiver paths", 998, 774, 16, amber);
+    } else if (model.settings_tab == SettingsTab::Receiver) {
         auto &settings = model.draft.settings;
         if (button(font, "8-bit trial", {998, 538, 190, 30}, mouse)) {
             settings.speckle_strength = 0.65;
@@ -1150,9 +1195,31 @@ void draw_pool_coordinates(const Model &model, Vector2 tx, float radius) {
     }
 }
 
-void draw_sonar_image(const SonarTexture &image, int radius_pixels, Rectangle sonar_image_area) {
+std::array<Color, 6> palette_stops(Palette palette) {
+    std::array<Color, 6> stops{{{7, 26, 67, 255}, {11, 60, 115, 255}, {28, 161, 118, 255},
+                                {212, 232, 57, 255}, {255, 156, 26, 255}, {229, 38, 30, 255}}};
+    if (palette != Palette::Classic) {
+        for (unsigned i = 0; i < stops.size(); ++i) {
+            const auto v = static_cast<unsigned char>(i * 51);
+            stops[i] = palette == Palette::Grayscale ? Color{v, v, v, 255}
+                : Color{static_cast<unsigned char>(v / 3), v, static_cast<unsigned char>(v * 0.9), 255};
+        }
+    }
+    return stops;
+}
+
+void draw_sonar_image(const Model &model, const SonarTexture &image, int radius_pixels,
+                      Rectangle sonar_image_area) {
     const int footprint = std::max(1, image.texture.width / radius_pixels);
+    const auto stops = palette_stops(model.palette);
+    std::array<float, 18> rgb{};
+    for (unsigned i = 0; i < stops.size(); ++i) {
+        rgb[3*i] = stops[i].r / 255.0F;
+        rgb[3*i+1] = stops[i].g / 255.0F;
+        rgb[3*i+2] = stops[i].b / 255.0F;
+    }
     BeginShaderMode(image.shader);
+    SetShaderValueV(image.shader, image.palette_location, rgb.data(), SHADER_UNIFORM_VEC3, 6);
     SetShaderValue(image.shader, image.footprint_location, &footprint, SHADER_UNIFORM_INT);
     DrawTexturePro(image.texture,
                    {0, 0, static_cast<float>(image.texture.width), static_cast<float>(image.texture.height)},
@@ -1181,16 +1248,32 @@ void sonar_panel(Model &model, const SonarTexture &image, int radius_pixels, Vec
     };
     const std::string filter_label = image.noise_filter == NoiseFilter::Off ? "" :
         (image.noise_filter == NoiseFilter::Light ? "  |  Light filter" : "  |  Strong filter");
+    draw_sonar_image(model, image, radius_pixels, sonar_image_area);
+    if (model.show_legend) {
+        const auto colors = palette_stops(model.palette);
+        const int x = static_cast<int>(x0 + width) - 44;
+        const int y = static_cast<int>(sonar_image_area.y + sonar_image_area.height) - 157;
+        DrawRectangle(x - 4, y - 7, 48, 166, Fade(background, 0.9F));
+        for (int i = 0; i < 5; ++i) {
+            DrawRectangleGradientV(x, y + i * 30, 10, 30, colors[5-i], colors[4-i]);
+        }
+        for (int i = 0; i <= 5; ++i) {
+            label(font, std::to_string(255 - i * 51), static_cast<float>(x + 13),
+                  static_cast<float>(y + i * 30 - 8), 16, muted);
+        }
+    }
     if (comparison) {
-        label(font, corrected ? "Motion corrected" : "Raw headings", x0, y0, 23);
+        label(font, corrected ? "Corrected" : "Raw headings", x0, y0, 23);
+        if (corrected && model.sweep_coverage < 100 &&
+            button(font, model.show_history ? "History on" : "History off", tab(1, 3, 0), mouse,
+                   model.show_history)) model.show_history = !model.show_history;
         label(font, (corrected ? "Returns in the last ping's frame"
                                : "Original angles and ranges") + filter_label, x0, y0 + row, 18, muted);
         if (corrected && button(font, "Back to sonar", tab(2, 3, 0), mouse)) {
             model.compare_motion = false;
         }
-        draw_sonar_image(image, radius_pixels, sonar_image_area);
         const auto range = number(model.config.settings.max_range_m, 1) + " m outer ring";
-        label(font, corrected ? range + " | Same gain and span"
+        label(font, corrected ? range + (image.history ? " | Faded history (simulated motion)" : " | Same gain and span")
                               : range + " | " + std::to_string(model.sweep->headings) +
                                 " pings across " + number(model.sweep->window_seconds, 1) + " s",
               x0, footer_y, 16, muted);
@@ -1229,7 +1312,6 @@ void sonar_panel(Model &model, const SonarTexture &image, int radius_pixels, Vec
             }
         }
     }
-    draw_sonar_image(image, radius_pixels, sonar_image_area);
     const Vector2 center{sonar_image_area.x + sonar_image_area.width / 2,
                          sonar_image_area.y + sonar_image_area.height / 2};
     const float radius = sonar_image_area.width / 2;
@@ -1305,7 +1387,7 @@ void sonar_panel(Model &model, const SonarTexture &image, int radius_pixels, Vec
             wall_summary = "Previous walls | New returns filtered";
         } else {
             wall_summary = std::to_string(model.estimate.walls.size()) + " walls | " +
-                           std::to_string(support) + "+ angles | RMS " +
+                           (model.estimate.incremental ? "local fit | RMS " : std::to_string(support) + "+ angles | RMS ") +
                            number(residual / static_cast<double>(model.estimate.walls.size()), 3) + " m";
         }
         label(font, wall_summary + track_summary, x0, info_y, 16,
@@ -1556,10 +1638,13 @@ void draw_play_settings(Model &model, Font font, Box area, float h, Vector2 mous
     if (button(font, sweep.c_str(), {x(1), y + h + 8, width, h}, mouse, model.sweep_coverage != 0)) {
         model.set_sweep_coverage(model.sweep_coverage >= 100 ? 0 : model.sweep_coverage + 25);
     }
-    if (button(font, model.route_motion_bias ? "Motion bias: on" : "Motion bias: off",
-               {x(2), y + h + 8, width, h}, mouse, model.route_motion_bias)) {
+    const float half = (width - 6) / 2;
+    if (button(font, "Motion bias", {x(2), y + h + 8, half, h}, mouse, model.route_motion_bias)) {
         model.route_motion_bias = !model.route_motion_bias;
     }
+    if (button(font, model.incremental_walls ? "Incremental fit" : "Full fit",
+               {x(2) + half + 6, y + h + 8, half, h}, mouse, model.incremental_walls))
+        model.toggle_incremental_walls();
 }
 
 void draw_coordinates(const Model &model, Font font, Box area) {
@@ -1664,18 +1749,22 @@ void update_sonar_texture(const Model &model, SonarTexture &image, SonarImageMod
     const bool combined_raw = display && !estimated && channel == Channel::Combined;
     const bool inverted = combined_raw && model.inverse_object_image;
     const bool stacked = combined_raw && model.object_stack.has_value();
+    const bool history = mode == SonarImageMode::CorrectedSweep && model.show_history &&
+                         model.sweep && !model.history.empty();
     const auto filter = (combined_raw || !display) ? model.noise_filter : NoiseFilter::Off;
     if (image.texture.id && image.revision == model.scan_revision &&
         image.mode == mode && image.channel == channel && image.estimated_pool == estimated &&
         (!(estimated || stacked) || image.estimate_revision == model.estimate_revision) &&
         image.inverted == inverted && image.stacked == stacked && image.noise_filter == filter &&
+        image.history == history &&
         image.gain_db == model.gain_db && image.dynamic_range_db == model.dynamic_range_db) {
         return;
     }
     if (image.shader.id == 0) {
         image.shader = LoadShaderFromMemory(nullptr, sonar_fragment_shader);
         image.footprint_location = GetShaderLocation(image.shader, "rangeFootprint");
-        if (image.footprint_location < 0) {
+        image.palette_location = GetShaderLocation(image.shader, "stops[0]");
+        if (image.footprint_location < 0 || image.palette_location < 0) {
             throw std::runtime_error("Could not load the sonar polar rendering shader.");
         }
     }
@@ -1685,31 +1774,40 @@ void update_sonar_texture(const Model &model, SonarTexture &image, SonarImageMod
     const bool correct = model.sweep && (mode == SonarImageMode::CorrectedSweep ||
         (estimated && model.estimate.status != PoolInferenceStatus::Insufficient));
     const double bin_width = model.config.settings.max_range_m / static_cast<double>(bin_count);
+    image.sources.assign(correct ? image.levels.size() : 0, -1);
     for (unsigned heading = 0; heading < model.scan.size(); ++heading) {
-        const auto pose = correct ? model.sweep->poses[heading] : HeadingPose{};
+        const auto *past = history && model.scan[heading].empty() ? &model.history[heading] : nullptr;
+        const auto pose = past ? past->pose : correct ? model.sweep->poses[heading] : HeadingPose{};
         const double bearing = (heading * 0.9 + pose.yaw_deg) * (3.14159265358979323846 / 180);
         const double x = std::cos(bearing), y = std::sin(bearing);
-        const auto &profile = stacked ? (*model.object_stack)[heading] : model.scan[heading];
+        const auto &profile = past ? past->samples : stacked ? (*model.object_stack)[heading] : model.scan[heading];
         const double cutoff = display_noise_cutoff(profile, filter);
-        for (std::size_t bin = 0; bin < model.scan[heading].size(); ++bin) {
-            const double energy = stacked ? (*model.object_stack)[heading][bin].combined_intensity()
-                                  : display ? model.image_energy(heading, bin)
-                                          : model.scan[heading][bin].combined_intensity();
-            auto level = static_cast<unsigned char>(255 * model.display_level(energy - cutoff));
+        const double fade = past ? 0.75 - 0.07 * past->age : 1;
+        for (std::size_t bin = 0; bin < profile.size(); ++bin) {
+            const double energy = display && !stacked ? model.image_energy(heading, bin)
+                                                     : profile[bin].combined_intensity();
+            auto level = static_cast<unsigned char>(255 * fade * model.display_level(energy - cutoff));
             if (inverted && model.scan[heading][bin].center_range_m >= sonar::minimum_range_m) {
                 level = static_cast<unsigned char>(255 - level);
             }
             if (!correct) {
                 image.levels[heading * bin_count + bin] = level;
-            } else if (level) {
-                const double r = model.scan[heading][bin].center_range_m;
+            } else {
+                const double r = profile[bin].center_range_m;
                 const double px = pose.origin[0] + r * x, py = pose.origin[1] + r * y;
                 const auto range_bin = static_cast<std::size_t>(std::hypot(px, py) / bin_width);
                 if (range_bin < bin_count) {
                     const auto angle = (static_cast<int>(std::lround(std::atan2(py, px) *
                                          (200 / 3.14159265358979323846))) + 400) % 400;
-                    auto &pixel = image.levels[static_cast<std::size_t>(angle) * bin_count + range_bin];
-                    pixel = std::max(pixel, level);
+                    const auto cell = static_cast<std::size_t>(angle) * bin_count + range_bin;
+                    const int previous = image.sources[cell];
+                    const auto old_age = previous < 0 ? 99U : history
+                        ? model.history[static_cast<std::size_t>(previous) / bin_count].age : 0U;
+                    const auto age = past ? past->age : 0U;
+                    if (age < old_age || (age == old_age && level > image.levels[cell])) {
+                        image.levels[cell] = level;
+                        image.sources[cell] = static_cast<int>(heading * bin_count + bin);
+                    }
                 }
             }
         }
@@ -1733,10 +1831,51 @@ void update_sonar_texture(const Model &model, SonarTexture &image, SonarImageMod
     image.channel = channel;
     image.estimated_pool = estimated;
     image.stacked = stacked;
+    image.history = history;
     image.inverted = inverted;
     image.noise_filter = filter;
     image.gain_db = model.gain_db;
     image.dynamic_range_db = model.dynamic_range_db;
+}
+
+// Match the shader's nearest bearing and maximum over the radial pixel footprint.
+static void inspect_pixel(const Model &model, const SonarTexture &image, Box area, Rectangle square,
+                          int radius_pixels, Vector2 mouse, Font font) {
+    const double x = 1 - 2 * (mouse.y - square.y) / square.height;
+    const double y = 1 - 2 * (mouse.x - square.x) / square.width;
+    const double radius = std::hypot(x, y);
+    if (radius >= 1) return;
+    constexpr double pi = 3.14159265358979323846;
+    const int bearing = (static_cast<int>(std::lround(std::atan2(y, x) * 200 / pi)) + 400) % 400;
+    const int bins = image.texture.width;
+    const int bin = static_cast<int>(radius * bins);
+    const int span = std::max(1, bins / radius_pixels);
+    int best = bearing * bins + bin;
+    for (int i = std::max(0, bin - span); i <= std::min(bins - 1, bin + span); ++i) {
+        const int at = bearing * bins + i;
+        if (image.levels[at] > image.levels[best]) best = at;
+    }
+    const int source = image.sources.empty() ? best : image.sources[best];
+    const float tx = mouse.x < area.x + area.width / 2 ? area.x + area.width - 235 : area.x + 8;
+    const float ty = mouse.y < area.y + area.height / 2 ? area.y + area.height - 120 : area.y + 85;
+    DrawRectangleRounded({tx, ty, 227, 85}, 0.14F, 4, Fade(background, 0.96F));
+    label(font, "Display  " + std::to_string(image.levels[best]) + " / 255", tx+9, ty+7, 18, cyan);
+    if (source < 0 || (!image.history && model.scan[source / bins].empty())) {
+        label(font, "No sample here", tx+9, ty+32, 18, muted);
+        return;
+    }
+    const unsigned heading = static_cast<unsigned>(source / bins);
+    const auto index = static_cast<std::size_t>(source % bins);
+    const auto *past = image.history && model.scan[heading].empty() ? &model.history[heading] : nullptr;
+    const auto &sample = past ? past->samples[index] : model.scan[heading][index];
+    const double energy = image.stacked && model.object_stack ? (*model.object_stack)[heading][index].combined_intensity()
+        : image.channel == Channel::Combined ? sample.combined_intensity() : model.channel_energy(sample);
+    label(font, "Ping  " + number(heading * 0.9, 1) + " deg   " + number(sample.center_range_m) + " m",
+          tx+9, ty+32);
+    const auto db = energy > 0 && model.scan_reference > 0
+        ? number(10 * std::log10(energy / model.scan_reference), 1) + " dB" : "no return";
+    label(font, (past ? "Age " + std::to_string(past->age) + " scans   " :
+                 image.stacked ? "Median  " : "Signal  ") + db, tx+9, ty+56, 18, past ? amber : muted);
 }
 
 void update_camera_input(Model &model, const Layout &layout, CameraInput &input, Vector2 mouse) {
@@ -1853,7 +1992,7 @@ void draw_interface(Model &model, RenderTexture2D world, const SonarTexture &son
         IsKeyPressed(KEY_H)) {
         model.help_open = !model.help_open;
         if (model.help_open) {
-            constexpr std::array topics{"Pool", "Scatter", "Current", "Receiver", "Object filter", "Saved"};
+            constexpr std::array topics{"Pool", "Scatter", "Current", "Receiver", "Object filter", "Saved", "AUV"};
             if (model.settings_open) model.help_topic = topics[static_cast<unsigned>(model.settings_tab)];
             else if (model.display_open) model.help_topic = "Display";
             else if (model.details_open) model.help_topic = "Rays and waves";
@@ -2016,6 +2155,8 @@ void draw_interface(Model &model, RenderTexture2D world, const SonarTexture &son
         square.x = area.x + (area.width - square.width) / 2;
         sonar_panel(model, texture, sonar_radius_pixels, content_mouse, font, area, square, s, h,
                     raw_comparison != nullptr, corrected);
+        if (model.inspect_pixels) inspect_pixel(model, texture, area, square, sonar_radius_pixels,
+                                                content_mouse, font);
         EndScissorMode();
     };
     if (raw_comparison) scan_panel(layout.ray_panel, *raw_comparison, false);
@@ -2216,6 +2357,18 @@ void draw_interface(Model &model, RenderTexture2D world, const SonarTexture &son
                 }
                 py += 42;
             };
+            constexpr std::array palettes{"Ping360 Classic", "Monochrome", "Grayscale"};
+            const auto palette = static_cast<unsigned>(model.palette);
+            if (button(font, palettes[palette], {px, py, p.width - 36, 30}, drawer_mouse)) {
+                model.palette = static_cast<Palette>((palette + 1) % palettes.size());
+            }
+            py += 37;
+            const float half = (p.width - 44) / 2;
+            if (button(font, "Intensity legend", {px, py, half, 29}, drawer_mouse, model.show_legend))
+                model.show_legend = !model.show_legend;
+            if (button(font, "Pixel inspector", {px + half + 8, py, half, 29}, drawer_mouse, model.inspect_pixels))
+                model.inspect_pixels = !model.inspect_pixels;
+            py += 38;
             brightness("Gain: " + number(model.gain_db, 0) + " dB", model.gain_db, -40, 60, 5);
             brightness("Span: " + number(model.dynamic_range_db, 0) + " dB", model.dynamic_range_db,
                        20, 120, 10);
@@ -2245,11 +2398,6 @@ void draw_interface(Model &model, RenderTexture2D world, const SonarTexture &son
                        {px, py, p.width - 36, 30}, drawer_mouse, model.show_particle_markers)) {
                 model.show_particle_markers = !model.show_particle_markers;
             }
-            py += 46;
-            wrapped(font,
-                    "Drag the 3D view to orbit. Move sonar uses the pool top view; Align sonar "
-                    "matches the image frame.",
-                    px, py, p.width - 36, 18, muted);
         } else if (model.settings_open) {
             draw_panel(
                 {978, 457, 438, 406}, p, [&](Vector2 local) { configuration(model, local, font); },

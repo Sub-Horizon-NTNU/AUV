@@ -487,9 +487,14 @@ double specular_energy(const Config &config, double fraction, double survival, d
 void receive_path(const Config &config, Ping &ping, std::vector<PathVertex> path, unsigned ray_id,
                   double azimuth_deg, double elevation_deg, unsigned outward_hits,
                   unsigned total_hits, double outbound_m, double return_m, double energy,
-                  ReturnKind kind) {
+                  ReturnKind kind, double layer_ratio = 1.0) {
     const double total = outbound_m + return_m;
-    if (energy <= 0 || total > 2 * config.settings.max_range_m ||
+    double apparent = total / 2;
+    if (kind == ReturnKind::Refracted) {
+        const double inside = length(path[2].position_m - path[1].position_m);
+        apparent += inside * (1 / layer_ratio - 1);
+    }
+    if (energy <= 0 || apparent > config.settings.max_range_m ||
         total_hits > config.settings.max_outward_hits) {
         return;
     }
@@ -501,13 +506,14 @@ void receive_path(const Config &config, Ping &ping, std::vector<PathVertex> path
               azimuth_deg,
               elevation_deg,
               total,
-              total / config.settings.sound_speed_m_s,
-              total / 2,
+              2 * apparent / config.settings.sound_speed_m_s,
+              apparent,
               energy,
-              total / 2 >= minimum_range_m && total / 2 < config.settings.max_range_m,
+              apparent >= minimum_range_m && apparent < config.settings.max_range_m,
               std::move(path)};
     echo.return_kind = kind;
-    echo.return_start_vertex = outward_hits;
+    echo.layer_speed_ratio = layer_ratio;
+    echo.return_start_vertex = kind == ReturnKind::Refracted ? 2 : outward_hits;
     echo.outbound_path_m = outbound_m;
     echo.return_path_m = return_m;
     echo.arrival_azimuth_deg = arrival.first;
@@ -566,7 +572,7 @@ void receive_single_wall_specular(const Config &config, const std::vector<Obstac
     }
     for (unsigned index = 0; index < boxes.size(); ++index) {
         const auto &solid = boxes[index];
-        const unsigned ray = first_ray_id + 6 + (config.varied_obstacles == 3 ? 12 : 6) * index;
+        const unsigned ray = first_ray_id + 6 + (config.varied_obstacles == 3 || config.auv_body == 3 ? 12 : 6) * index;
         if (solid.shape == ObstacleShape::Prism) {
             for (unsigned i = 0; i < solid.rim.size(); ++i) {
                 receive(rim_normal(solid.rim, i) * -1, ray + i, index + 1);
@@ -685,6 +691,48 @@ EdgeReturn edge_return(const Config &config, const std::vector<ObstacleBox> &box
     return best;
 }
 
+// Local planar water layer parallel to the tangent at a sampled object patch.
+// Hold the reflecting patch and sonar fixed. Solve sin(theta_in)/c_in =
+// sin(theta_out)/c_out for the crossing point by monotonic bisection.
+void refracted_patch(const Config &config, const std::vector<ObstacleBox> &boxes,
+                     const Hit &hit, Vec3 normal, unsigned ray_id, double weight, Ping &ping) {
+    const auto &s = config.settings;
+    const auto rx = config.pose.position_m;
+    const auto delta = rx - hit.position_m;
+    const double depth = dot(delta, normal);
+    if (depth <= 1e-8) return;
+    const double layer = std::min(0.10, 0.5 * depth);
+    const double ratio = 1 + s.layer_speed_delta_m_s / s.sound_speed_m_s;
+    const auto tangent = delta - normal * depth;
+    const double width = length(tangent);
+    double low = 0, high = 1;
+    for (int i = 0; i < 36; ++i) {
+        const double f = (low + high) / 2;
+        const double a = width * f, b = width - a;
+        if (a / std::hypot(a, layer) < ratio * b / std::hypot(b, depth - layer)) low = f;
+        else high = f;
+    }
+    const auto cross = hit.position_m + normal * layer + tangent * ((low + high) / 2);
+    const double inside = length(cross - hit.position_m);
+    const double distance = inside + length(rx - cross);
+    const double gain = receiver_gain(cross - rx, config, ping.angle_grad);
+    const double original_gain = receiver_gain(hit.position_m - rx, config, ping.angle_grad);
+    if (gain <= 0 || original_gain <= 0 || obstacle_blocks_segment(boxes, rx, cross) ||
+        obstacle_blocks_segment(boxes, cross, hit.position_m)) return;
+    const double mu = std::min(1.0, layer / inside);
+    const double capture = s.receiver_radius_m * s.receiver_radius_m / (4 * distance * distance);
+    const double spread = reference_range_m / std::max(reference_range_m, distance);
+    const double energy = weight * (gain / original_gain) * gain *
+        diffuse_fraction(s, config.pool, hit, mu) * mu * capture * spread * spread *
+        std::exp(-2 * s.absorption_per_m * distance);
+    const auto angles = local_angles(cross - rx, config.pose);
+    const PathVertex boundary{cross, 0, false, 0, -1, true};
+    receive_path(config, ping, {{rx,0}, boundary,
+        {hit.position_m,hit.mask,false,hit.obstacle_id,hit.obstacle_reflection}, boundary, {rx,0}},
+        ray_id, angles.first, angles.second, 1, 1, distance, distance, energy,
+        ReturnKind::Refracted, ratio);
+}
+
 void diffuse_connections(const Config &config, const std::vector<ObstacleBox> &boxes,
                          unsigned angle_grad, const Hit &hit, Vec3 incoming,
                          const std::vector<PathVertex> &prefix, unsigned ray_id, double azimuth_deg,
@@ -699,6 +747,11 @@ void diffuse_connections(const Config &config, const std::vector<ObstacleBox> &b
     }
     const auto receiver = config.pose.position_m;
     const auto connect = [&](bool reflected, unsigned face) {
+        if (!reflected && outward_hits == 1 && hit.obstacle_id &&
+            hit.obstacle_id <= config.obstacle_count && config.settings.layer_speed_delta_m_s != 0) {
+            refracted_patch(config, boxes, hit, normal, ray_id, ray_weight, ping);
+            return;
+        }
         Vec3 contact{};
         if (reflected && !image_connection(hit.position_m, face, config, contact)) {
             return;
@@ -1085,6 +1138,8 @@ const char *return_kind_name(ReturnKind kind) {
         return "diffuse_receiver";
     case ReturnKind::Diffracted:
         return "edge_diffraction";
+    case ReturnKind::Refracted:
+        return "layer_refraction";
     case ReturnKind::Volume:
         return "volume";
     }
@@ -1227,6 +1282,35 @@ std::vector<ObstacleBox> scene_boxes(const Config &config) {
         boxes.push_back({{(pool.length_m - span) / 2, 0, 0},
                          {(pool.length_m + span) / 2, inset, height}, config.fixture_reflection});
     }
+    if (config.auv_body) {
+        const double yaw = config.pose.yaw_deg * degrees_to_radians;
+        const auto deck = config.pose.position_m - Vec3{0, 0, config.mount_height_m};
+        const auto part = [&](Vec3 offset, Vec3 half) -> ObstacleBox & {
+            ObstacleBox solid;
+            solid.yaw_cos = std::cos(yaw);
+            solid.yaw_sin = std::sin(yaw);
+            const auto center = deck + rotate_obstacle_offset(solid, offset);
+            solid.min_m = center - half;
+            solid.max_m = center + half;
+            solid.reflection = 0.72;
+            solid.roughness_m = 0.0002;
+            boxes.push_back(solid);
+            return boxes.back();
+        };
+        if (config.auv_body == 1) {
+            part({0, 0, -0.16}, {0.65, 0.30, 0.16});
+        } else if (config.auv_body == 2) {
+            for (double side : {-0.30, 0.30}) part({0, side, -0.15}, {0.80, 0.11, 0.15});
+            part({0, 0, -0.055}, {0.16, 0.19, 0.055});
+        } else {
+            auto &pod = part({0, 0, -0.18}, {0.95, 0.26, 0.18});
+            pod.shape = ObstacleShape::Prism;
+            for (Vec3 p : {Vec3{-0.95,-0.12,0}, {-0.50,-0.26,0}, {0.55,-0.26,0},
+                           {0.95,0,0}, {0.55,0.26,0}, {-0.50,0.26,0}, {-0.95,0.12,0}}) {
+                pod.rim.push_back(deck + rotate_obstacle_offset(pod,p) - Vec3{0,0,0.36});
+            }
+        }
+    }
     return boxes;
 }
 
@@ -1251,6 +1335,23 @@ double obstacle_footprint_gap_m(const ObstacleBox &obstacle, double x, double y)
     const auto p = inverse_obstacle_offset(obstacle, {x - center.x, y - center.y, 0}) + center;
     return std::hypot(p.x - std::clamp(p.x, obstacle.min_m.x, obstacle.max_m.x),
                       p.y - std::clamp(p.y, obstacle.min_m.y, obstacle.max_m.y));
+}
+
+// Conservative yawed bounding boxes for hull clearance, including curved targets.
+static bool overlaps_hull(const ObstacleBox &a, const ObstacleBox &b) {
+    if (a.max_m.z <= b.min_m.z || a.min_m.z >= b.max_m.z) return false;
+    const auto delta = (a.min_m + a.max_m - b.min_m - b.max_m) * 0.5;
+    const auto extent = [](const ObstacleBox &box, Vec3 axis) {
+        const auto half = (box.max_m - box.min_m) * 0.5;
+        const auto local = inverse_obstacle_offset(box, axis);
+        return half.x * std::abs(local.x) + half.y * std::abs(local.y);
+    };
+    for (const auto *box : {&a, &b}) {
+        for (const auto axis : {Vec3{box->yaw_cos,box->yaw_sin,0}, Vec3{-box->yaw_sin,box->yaw_cos,0}}) {
+            if (std::abs(dot(axis,delta)) >= extent(a,axis) + extent(b,axis)) return false;
+        }
+    }
+    return true;
 }
 
 void validate(const Config &config) {
@@ -1315,9 +1416,27 @@ void validate(const Config &config) {
     require_count(config.pool_fixture, 0, 2, "pool_fixture");
     require_range(config.fixture_reflection, 0, 1, "fixture_reflection");
     require_count(config.settings.beam_taper, 0, 1, "beam_taper");
-    if (config.obstacle_count > 0 || config.pool_fixture > 0) {
+    require_count(config.auv_body, 0, 3, "auv_body");
+    require_range(config.mount_height_m, 0.06, 0.5, "mount_height_m");
+    require_range(config.settings.layer_speed_delta_m_s, -60, 60, "layer_speed_delta_m_s");
+    if (config.obstacle_count > 0 || config.pool_fixture > 0 || config.auv_body) {
         const auto position = config.pose.position_m;
-        for (const auto &box : scene_boxes(config)) {
+        const auto scene = scene_boxes(config);
+        unsigned id = 0;
+        for (const auto &box : scene) {
+            if (is_hull(config, ++id)) {
+                for (double sx : {-0.5,0.5}) for (double sy : {-0.5,0.5}) {
+                    const auto d = box.max_m - box.min_m;
+                    const auto corner = (box.max_m + box.min_m)*0.5 +
+                        rotate_obstacle_offset(box, {sx*d.x, sy*d.y, -0.5*d.z});
+                    if (corner.x <= 0 || corner.x >= config.pool.length_m ||
+                        corner.y <= 0 || corner.y >= config.pool.width_m || corner.z <= 0)
+                        throw std::invalid_argument("AUV hull intersects pool boundary");
+                }
+                for (unsigned j = 0; j < scene.size() && !is_hull(config,j+1); ++j)
+                    if (overlaps_hull(box, scene[j]))
+                        throw std::invalid_argument("AUV hull needs clearance from objects and fixtures");
+            }
             const double nearest_z = std::clamp(position.z, box.min_m.z, box.max_m.z);
             const double aperture = config.settings.return_model == ReturnModel::ReceiverPaths
                                         ? config.settings.receiver_radius_m

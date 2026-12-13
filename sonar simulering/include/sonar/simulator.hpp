@@ -81,7 +81,7 @@ struct Pose {
 enum class SurfaceModel { Legacy, Roughness };
 enum class EchoKind { Surface, Volume };
 enum class ReturnModel { Reciprocal, ReceiverPaths };
-enum class ReturnKind { Reciprocal, SpecularReceiver, DiffuseReceiver, Volume, Diffracted };
+enum class ReturnKind { Reciprocal, SpecularReceiver, DiffuseReceiver, Volume, Diffracted, Refracted };
 const char *return_kind_name(ReturnKind kind);
 
 struct Settings {
@@ -124,6 +124,7 @@ struct Settings {
     double receiver_floor{2e-14}; // Fixed intensity threshold in simulation units.
     unsigned receiver_span_db{}; // Zero bypasses the experimental 8-bit log receiver.
     unsigned edge_diffraction{}; // Single-edge detour on blocked diffuse return legs.
+    double layer_speed_delta_m_s{}; // Speed offset in a local water layer at an object.
 };
 
 struct SurfaceResponse {
@@ -156,7 +157,14 @@ struct Config {
     unsigned varied_obstacles{}; // 0: boxes, 1: classic, 2: materials, 3: irregular mix.
     unsigned pool_fixture{}; // 0: none, 1: steps, 2: wall bench.
     double fixture_reflection{0.75};
+    unsigned auv_body{}; // 0 off, 1 compact, 2 twin hull, 3 tapered.
+    double mount_height_m{0.09}; // Acoustic centre above deck.
 };
+
+inline bool is_hull(const Config &config, unsigned id) {
+    const unsigned fixtures = config.pool_fixture == 1 ? 3U : config.pool_fixture == 2 ? 1U : 0U;
+    return config.auv_body && id > config.obstacle_count + fixtures;
+}
 
 inline constexpr double horizontal_beam_width_deg = 2.0;
 inline constexpr double vertical_beam_width_deg = 25.0;
@@ -166,7 +174,7 @@ inline constexpr double minimum_range_m = 0.75;
 void validate(const Config &config);
 
 std::vector<ObstacleBox> obstacle_boxes(const Config &config);
-// Movable test obstacles first, then static pool fixtures. Contact IDs index this list.
+// Test obstacles first, then pool fixtures and finally the attached hull.
 std::vector<ObstacleBox> scene_boxes(const Config &config);
 double obstacle_footprint_gap_m(const ObstacleBox &obstacle, double x, double y);
 double beam_extent_scale(const Settings &settings);
@@ -179,6 +187,7 @@ struct PathVertex {
     bool volume_scatter{};  // With mask zero, distinguishes a particle from the sonar endpoints.
     unsigned obstacle_id{}; // 0 for pool faces, otherwise one-based box index.
     double obstacle_reflection{-1}; // Contact material; older diagnostic paths may omit it.
+    bool layer_boundary{};
 };
 
 struct Echo {
@@ -207,6 +216,7 @@ struct Echo {
     // Receiver-to-last-leg direction in the local sonar frame, degrees.
     double arrival_azimuth_deg{};
     double arrival_elevation_deg{};
+    double layer_speed_ratio{1}; // Inside / outside, for playback of refracted segments.
 
     bool is_multipath() const;
 };
