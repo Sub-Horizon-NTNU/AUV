@@ -86,6 +86,7 @@ auto numeric_fields(Scene &config) {
         {"volume_strength", &config.settings.volume_strength},
         {"speckle_strength", &config.settings.speckle_strength},
         {"receiver_noise_mean", &config.settings.receiver_noise_mean},
+        {"receiver_floor", &config.settings.receiver_floor},
         {"water_backscatter_per_m", &config.settings.water_backscatter_per_m},
         {"water_current_x_m_s", &config.settings.water_current_x_m_s},
         {"water_current_y_m_s", &config.settings.water_current_y_m_s},
@@ -113,6 +114,8 @@ auto count_fields(Scene &config) {
         {"volume_seed", &config.settings.volume_seed},
         {"receiver_seed", &config.settings.receiver_seed},
         {"receiver_pulse_shaping", &config.settings.receiver_pulse_shaping},
+        {"receiver_span_db", &config.settings.receiver_span_db},
+        {"edge_diffraction", &config.settings.edge_diffraction},
         {"return_reflections", &config.settings.return_reflections},
     };
 }

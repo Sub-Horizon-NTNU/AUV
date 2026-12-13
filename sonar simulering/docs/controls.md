@@ -1,0 +1,165 @@
+# Ping360 control guide
+
+## Start here
+
+### Follow a single ping
+Choose Top and Align sonar. Choose Raw returns and All. Click a bright wall, then open Details and play a pulse in Ray paths. The head sends a narrow fan, about 2 degrees across and 25 degrees vertically. A full image combines many headings.
+
+### Why ghosts appear
+Each return goes on the transmitting bearing at half its total travel distance. An 8 m round trip appears at 4 m. A bounce extending that trip to 12 m appears at 6 m, even if the wall is still at 4 m. Reducing range cuts late arrivals but leaves shorter ghosts.
+
+### Three different filters
+Display changes pixels. Estimated pool changes wall selection. Object filter changes evidence and tracking. Settings for the scene and receiver change the actual samples after Apply draft. Keep the pose and seeds fixed when comparing one setting.
+
+## Pool
+
+### Dimensions and pose
+Length X, width Y and depth Z are metres. Sonar X and Y start at the pool corner. Z is height above the floor. Coords instead reports offsets from the centre. Move sonar switches to the pool top view. Drag TX / RX and release to recalculate.
+
+### Objects and Moving
+Choose up to 30 objects. Moving selects how many can change position with scene time. Fixed boxes give simple faces. Classic mix adds curved targets and plates. Mixed materials varies size, rotation, reflection and roughness. Irregular mix adds asymmetric prisms. Next seed changes the generated scene.
+
+### Fixture and Reflection
+Steps or a bench can break a wall outline. Reflection controls the energy fraction reflected by the fixture. Check whether an apparent extra wall follows the fixture when you change viewpoint.
+
+### Receive range and contacts
+Range sets the listening window. At 50 m and 1200 samples each bin covers about 4.17 cm. Longer range with the same sample count coarsens the bins. Max outward contacts limits all surface contacts in receiver paths and outbound contacts in reciprocal mode. Higher budgets allow longer paths and cost more work.
+
+## Scatter
+
+### Surface and RMS roughness
+RMS is the root mean square surface height in mm. The roughness model splits energy between mirror-like and diffuse reflection using wavelength and incidence. Rougher surfaces can make oblique walls easier to see while weakening sharp reflections. Materials can override scene roughness. Legacy backscatter uses a fixed fraction.
+
+### Water and particles
+Water scatter adds a distributed background along the illuminated water. Point-scatterer stress test adds distinct strong returns. Particle samples changes their number and Particle strength changes their relative response. Inspect Volume to isolate both. Hiding markers leaves this energy intact.
+
+### Routes
+Legacy reciprocal reverses the outgoing route. Receiver paths checks which mirror paths reach the receiver and tests diffuse connections directly or via another surface. Many reflected rays miss the receiver.
+
+### Diffraction
+In receiver paths a blocked diffuse return can detour via one edge of a box, plate or prism. The extra path delays and weakens it. Check Details and Ray paths. This approximation omits multiple edges, curved blockers and phase interference.
+
+## Current
+
+### Flow and time
+Flow X and Y are velocities in pool axes in m/s. Water time selects a snapshot. A flow of 0.02 m/s moves the scattering pattern by 0.20 m over 10 seconds. The model moves water scatter, leaving the sonar pose fixed.
+
+### Compare snapshots
+Apply Gentle flow preset at time zero. Inspect Raw returns and Volume. Advance time 10 s and Apply draft again. Check Coords for a change in position error. With water and particles both off, the scattering pattern has no signal to move.
+
+### Isolate drift
+Changing time can also change receiver noise. Start with Receiver effects off and stationary objects. For vehicle drift use route motion bias instead.
+
+## Receiver
+
+### 8-bit trial and Effects off
+The trial combines shaped pulse, tapered beam, speckle, additive noise and a logarithmic 8-bit stage. Effects off disables those five effects. Apply draft after changing them. To test digitization alone start with Effects off and enable only the 8-bit span.
+
+### Speckle and Noise per bin
+Speckle varies existing surface returns. Additive noise also fills empty bins. Next seed gives a repeatable alternative realization. A weak wall can survive a given seed and disappear on another.
+
+### Pulse and beam
+Shaped pulse spreads energy into later bins through a 60 microsecond response. Closely spaced echoes can merge. A tapered beam gives less weight to rays near the fan edges. Uniform gives them equal angular weight.
+
+### Floor and span
+Below Floor the output is zero. Span sets how far above Floor the receiver saturates. Intermediate levels share 255 nonzero codes. The estimator receives the decoded signal. Display gain cannot restore clipped detail. The transfer curve and levels are experimental.
+
+## Object filter
+
+### Echo, Shadow and Contour
+Toggle each independently. Echo groups strong interior returns. Shadow looks for a sustained drop behind a front. Contour links contrast edges into lines and corners. A bright face followed by darkness can support multiple methods. Purple diamonds indicate shadow alone and cyan diamonds pair echo and shadow.
+
+### Object threshold
+This percentage controls track persistence. Raising it requires more evidence for display. It is neither a distance tolerance nor a probability of a correct detection. Use Coords and Scan for a single still image.
+
+### Stack 3 still scans
+Stop the route, use simultaneous capture and set Moving to zero. The median per sample across three snapshots suppresses isolated spikes in the combined view and contour input. Stable ghosts can survive. Use single scan restores the original. Invert raw contrast only changes brightness polarity.
+
+### Short-pulse rescan
+Recheck up to eight candidate sectors with half the pulse duration and signal energy. This can separate close returns but lose weak ones. Compare the grey original and white rescan in Profile. The full sweep still supplies the walls.
+
+### Locate nearest precisely
+Pauses the route and repeats three narrow scans around an eligible nearby target. A consistent point within 25 cm across repeats identifies a reflecting patch. Its distance from the object centre can still be large.
+
+## Saved
+
+### Save current setup
+Apply draft before saving. This stores the active scene, receiver, filter choices, route and selected view settings. Newer and Older browse snapshots. Load selected restores a setup and recalculates. Reload config reads the launch configuration.
+
+### Reproduce an experiment
+Record both seeds, pose, water time, layout, pulse width, filter strength and motion mode. A setup does not store track history, the three-scan stack or the display noise filter. For measured results use Test and keep its CSV.
+
+## Display
+
+### Gain and Span
+Gain shifts brightness in decibels. A wider display span brings weaker returns into view. Both use the strongest combined bin as the reference. Keep them fixed for visual comparisons. Receiver span instead controls quantization before estimation.
+
+### Noise filter
+Off shows the original combined image. Light and Strong subtract 1.5 or 3 times the lower quartile of positive samples per ping. Sparse pings pass unchanged. Strong can erase weak objects. This affects Raw returns / All and both Compare motion images only. Profile, estimates and test results use the original measurements.
+
+### All returns and Particle markers
+All returns animates accepted paths from a ping together. Turn it off to follow the selected echo. Particle markers hides or shows the points in the world view. To change their signal use Scatter.
+
+## Rays and waves
+
+### Ray paths and Details
+Cyan travels out and amber travels back. Purple shows where the receiver plots the echo. Select a return to inspect its route, time and length. Geometric routes can still appear when the receiver floor removes them from the image.
+
+### Wavefront
+A sampled front shows where emitted sound could travel. Cyan is incident and amber has reflected. Arrows indicate local direction. Green diffuse samples illustrate scattering. Hide diffuse samples removes the overlay. This view does not solve pressure or show every receiver connection.
+
+### Camera
+Drag in 3D to orbit and use the wheel to zoom. Reset restores the view. Top and Side isolate horizontal and vertical motion. Align sonar rotates the top view so local +X is up and +Y is left, matching the image. Pool frame restores the world axes.
+
+## Sonar image
+
+### Raw returns and Profile
+All combines direct, multipath, water and receiver noise. Direct, Multipath and Volume isolate simulated contributions for diagnosis. A real scan supplies combined intensity. Click the image and inspect Profile to see how energy varies with range at that heading.
+
+### Estimated pool
+The viewer takes up to 24 strong peaks per heading. It looks for perpendicular wall families with support across headings and checks opposing walls against the configured pool length and width. White segments show fitted support. A ghost can fit too. Missing support can yield partial walls or a raw fallback.
+
+### Relaxed, Balanced and Strict
+These presets require at least 14, 18 or 26 supporting headings respectively, along with other continuity and strength checks. Relaxed tolerates gaps. Strict can drop distant walls. Changing strength refits cached measurements and resets tracks.
+
+### Compare motion
+Choose By angle first. The left image plots original bearings. The right projects the same samples into the final ping frame using exact simulated pose offsets. Gaps or overlaps can come from reprojection. Correction removes motion distortion but leaves acoustic ghosts.
+
+## Play and timing
+
+### Play pulse, Replay and Loop
+Play pulse follows one transmission. Replay restarts it. Loop repeats playback. Display cycle sets animation seconds and View window selects how many physical milliseconds to show. Relative energy fade illustrates attenuation. These controls leave received samples unchanged.
+
+### TX width
+Apply draft / TX width changes the transmitted duration in microseconds. At 1480 m/s a 100 microsecond pulse covers 7.4 cm of apparent range because the sound travels out and back. Longer pulses can merge nearby echoes.
+
+### Play 360 scan and Sim speed
+The head turns at an illustrative rate while earlier emissions retain their launch directions. Sim speed advances simulation time faster, including calibration and route playback. Use By angle to study movement during acquisition.
+
+## Route and motion
+
+### Play route
+Ellipse, Figure eight, Wall pass and Zigzag sample different viewpoints. Object orbit circles a selected target. Watch Found, centre error and footprint gap. An echo on the near face can have zero footprint gap and substantial centre error.
+
+### Scripted route and Steer by estimate
+Scripted samples predefined poses. Estimated steering uses sonar fixes and falls back to commanded displacement between fixes. Dashed is planned, cyan simulated and amber navigation. Motion bias adds 3 percent distance and 2 degrees direction error to simulated movement.
+
+### Simultaneous and By angle
+Simultaneous uses one pose for the full scan. By angle uses 25 to 100 percent of a turn with changing poses. A partial sweep updates sooner but can miss an opposing wall.
+
+### Calibration
+Timed routes start at rest. Calibration selects 400, 200 or 100 headings over a full turn. Fewer headings reduce waiting time but can miss wall support. A failed coarse fix retries at 400. Movement needs a usable position.
+
+## Coords and Test
+
+### Sonar position
+Opposite wall distances locate the sonar relative to pool centre. For a level aligned sonar with 30 m behind and 20 m ahead, the X offset is (30 - 20) / 2 = +5 m. Combining many returns can produce sub-bin errors in simulation. Check failed fixes as well as the mean.
+
+### Scan and Tracks
+Scan compares current candidates to truth using the simulated pose for evaluation. Tracks scores established objects including remembered ones. Replaying a frozen frame adds no observations. A still image can have several candidates and zero tracks.
+
+### Matched and unmatched
+Each prediction and object can match once within 1 m of the footprint. Error measures distance to the centre. Unmatched counts leftover predictions. Subtract matched from total objects for misses. Nearby objects can be confused.
+
+### Test
+Start recording, run the route and stop recording. Summary and Percentiles describe recorded scans. Object results use visible tracks. Show last result opens the latest summary. Copy CSV path locates the rows. Compare equal routes, seeds and receiver settings before attributing an improvement to one switch.

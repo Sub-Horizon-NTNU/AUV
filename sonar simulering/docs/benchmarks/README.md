@@ -1,5 +1,36 @@
 # Pool position estimation benchmark
 
+## Receiver sensitivity, 2026-12-13
+
+The [60 scans](receiver.csv) use Balanced with all three object cues, 400
+headings and known 50 × 25 m dimensions. Starting from examples/pool.cfg,
+enable edge diffraction and irregular mix with seed 45. Repeat each pose
+with zero and 20 objects. Each scan is independent. The display filter
+does not enter the calculation.
+
+| Receiver | Fixes | Median XY error | Worst XY error |
+| --- | ---: | ---: | ---: |
+| Baseline | 12/12 | 1.15 cm | 1.66 cm |
+| Floor, clipping and 8-bit codes only | 12/12 | 1.51 cm | 22.89 cm |
+| Full 8-bit trial | 12/12 | 0.39 cm | 1.46 cm |
+| Trial with reported ranges scaled by 1.01 | 9/12 | 20.06 cm | 51.08 cm |
+| Trial with 10 times the noise mean | 11/12 | 2.36 cm | 3.09 cm |
+
+Errors cover successful fixes only. Blank errors are missed fixes. Both
+8-bit modes use floor 2e-14 and span 70 dB. The trial also enables beam
+taper, pulse shaping, speckle 0.65 and mean noise 1e-14. The improved
+median cannot be attributed to digitization. These six poses and one
+object seed measure sensitivity in simulation. Hardware accuracy remains open.
+
+| Case | X, Y, Z in metres | Yaw in degrees |
+| --- | --- | ---: |
+| center | 25, 12.5, 1.5 | 0 |
+| off | 10, 7.5, 1.5 | 17 |
+| corner | 2, 2, 1.5 | 37 |
+| wall | 28, 1.5, 1.4 | 82 |
+| upper | 34, 16, 2.2 | 125 |
+| lower | 13, 17, 0.8 | 24 |
+
 ## Mixed objects, 2026-12-12
 
 The [156 individual scans](mixed.csv) use Balanced, the known 50 × 25 m pool

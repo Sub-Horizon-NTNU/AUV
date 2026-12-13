@@ -38,7 +38,7 @@ struct Pool {
 inline constexpr double obstacle_reflection = 0.65;
 inline constexpr unsigned max_obstacles = 30;
 
-enum class ObstacleShape { Box, Sphere, Cylinder, Plate };
+enum class ObstacleShape { Box, Sphere, Cylinder, Plate, Prism };
 
 struct ObstacleBox {
     Vec3 min_m;
@@ -48,6 +48,8 @@ struct ObstacleBox {
     double yaw_cos{1};
     double yaw_sin{};
     double roughness_m{-1}; // Negative uses the scene's existing surface model.
+    // Convex counterclockwise footprint in world XY. Vertices lie on the lower cap.
+    std::vector<Vec3> rim{};
 };
 Vec3 rotate_obstacle_offset(const ObstacleBox &obstacle, Vec3 offset);
 
@@ -61,6 +63,7 @@ struct RayContact {
     double obstacle_reflection{};
     Vec3 curved_normal{}; // Unit outward normal when no pool-axis face is recorded.
     double obstacle_roughness_m{-1};
+    unsigned facet{}; // Identifies a prism face for front connectivity.
 };
 RayContact next_contact(Vec3 origin, Vec3 direction, const Pool &pool,
                         const std::vector<ObstacleBox> &boxes);
@@ -78,7 +81,7 @@ struct Pose {
 enum class SurfaceModel { Legacy, Roughness };
 enum class EchoKind { Surface, Volume };
 enum class ReturnModel { Reciprocal, ReceiverPaths };
-enum class ReturnKind { Reciprocal, SpecularReceiver, DiffuseReceiver, Volume };
+enum class ReturnKind { Reciprocal, SpecularReceiver, DiffuseReceiver, Volume, Diffracted };
 const char *return_kind_name(ReturnKind kind);
 
 struct Settings {
@@ -118,6 +121,9 @@ struct Settings {
     // Diffuse next-event return paths may use zero or one extra specular wall.
     unsigned return_reflections{1};
     unsigned beam_taper{}; // 0: uniform fan, 1: cosine-squared power pattern.
+    double receiver_floor{2e-14}; // Fixed intensity threshold in simulation units.
+    unsigned receiver_span_db{}; // Zero bypasses the experimental 8-bit log receiver.
+    unsigned edge_diffraction{}; // Single-edge detour on blocked diffuse return legs.
 };
 
 struct SurfaceResponse {
@@ -134,6 +140,10 @@ struct SurfaceResponse {
 SurfaceResponse surface_response(const Settings &settings, double incidence_cosine);
 SurfaceResponse contact_surface_response(const Settings &settings, const RayContact &hit,
                                          double incidence_cosine);
+/// Receiver-path diffuse fraction including material reflection and incidence,
+/// before outgoing angular weighting, spreading and receiver aperture.
+double diffuse_fraction(const Settings &settings, const Pool &pool, const RayContact &hit,
+                        double incidence_cosine);
 
 struct Config {
     Pool pool;
@@ -143,7 +153,7 @@ struct Config {
     unsigned moving_obstacle_count{}; // First N boxes follow seeded paths.
     unsigned obstacle_seed{42};
     double obstacle_time_s{};
-    unsigned varied_obstacles{}; // 0: fixed boxes, 1: original mix, 2: oriented objects and materials.
+    unsigned varied_obstacles{}; // 0: boxes, 1: classic, 2: materials, 3: irregular mix.
     unsigned pool_fixture{}; // 0: none, 1: steps, 2: wall bench.
     double fixture_reflection{0.75};
 };
@@ -234,7 +244,8 @@ struct Ping {
  * All interfaces use SI units except explicitly named angles.
  * Throws std::invalid_argument for invalid config or angle_grad outside [0,399].
  */
-Ping simulate_ping(const Config &config, unsigned angle_grad);
+// Short sector probes can reduce signal energy before receiver clipping.
+Ping simulate_ping(const Config &config, unsigned angle_grad, double signal_ratio = 1.0);
 
 /// Deterministic sparse point cloud inside the pool. MT19937 output is mapped explicitly
 /// to open-unit coordinates so the same seed produces the same positions across libraries.

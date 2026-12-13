@@ -338,6 +338,90 @@ void extended_horizon_and_reuse() {
     inside(many_seams, config);
 }
 
+void diffuse_transport() {
+    sonar::Config config;
+    config.settings.absorption_per_m = 0;
+    config.settings.surface_model = sonar::SurfaceModel::Legacy;
+    config.settings.backscatter_fraction = 0.25;
+    config.pool.wall_reflection = 0.8;
+    const double c = config.settings.sound_speed_m_s;
+    auto front = viewer::make_wavefront(config, 0, 1, 1);
+    viewer::WavefrontFrame frame;
+    front.sample_into(4.9 / c, frame, 0, true);
+    check(frame.diffuse.empty() && !frame.centre_split, "no scattering before the first contact");
+    front.sample_into(5.5 / c, frame, 0, true);
+    check(frame.diffuse.size() == viewer::diffuse_directions && frame.centre_split,
+          "wall launches a complete diffuse hemisphere");
+    near(frame.centre_split->specular, 0.6, "legacy specular share");
+    near(frame.centre_split->diffuse, 0.2, "legacy diffuse share");
+    double sum = 0;
+    for (const auto &p : frame.diffuse) {
+        check(p.position_m.x < 10, "wall scatters into water");
+        near(sonar::length(p.position_m - sonar::Vec3{10, 2.5, 1.5}), 0.5,
+             "secondary samples use remaining travel time");
+        sum += p.relative_energy;
+    }
+    near(sum * 25, 0.2, "weights conserve the diffuse budget independently of sample count");
+    near(frame.points.front().relative_energy * 5.5 * 5.5 + sum * 25, 0.8,
+         "the incident ray does not pay the diffuse loss twice");
+    front.sample_into(7 / c, frame, 0, true);
+    check(!frame.diffuse.empty() && frame.diffuse.size() < viewer::diffuse_directions,
+          "floor and surface clip outgoing diffuse samples");
+    for (const auto &p : frame.diffuse) {
+        check(p.position_m.z >= 0 && p.position_m.z <= 3, "diffuse samples remain inside the pool");
+    }
+    front.sample_into(5.5 / c, frame);
+    check(frame.diffuse.empty() && !frame.centre_split, "disabling overlay clears old samples");
+
+    config.settings.surface_model = sonar::SurfaceModel::Roughness;
+    config.settings.surface_roughness_m = 0;
+    front = viewer::make_wavefront(config, 0, 1, 1);
+    front.sample_into(5.5 / c, frame, 0, true);
+    check(frame.diffuse.empty(), "perfectly smooth wall has no diffuse branch");
+    front.boxes = {{{7, 2, 1}, {8, 3, 2}, 0.75, sonar::ObstacleShape::Box, 1, 0, 0.0004}};
+    front.sample_into(2.4 / c, frame, 0, true);
+    check(!frame.diffuse.empty() && frame.centre_split &&
+          frame.centre_split->specular + frame.centre_split->diffuse <= 0.75,
+          "local object roughness overrides the pool");
+    for (const auto &p : frame.diffuse) {
+        check(p.position_m.x < 7, "solid scatters outwards");
+    }
+    auto &box = front.boxes.front();
+    box.roughness_m = 0;
+    const auto energy = [&](sonar::ObstacleShape shape) {
+        box.shape = shape;
+        return front.sample_at_time(4 / c).points.front().relative_energy;
+    };
+    const double flat = energy(sonar::ObstacleShape::Box);
+    near(energy(sonar::ObstacleShape::Cylinder), flat / 5, "cylinder spreads in one dimension");
+    near(energy(sonar::ObstacleShape::Sphere), flat / 25, "sphere spreads in two dimensions");
+}
+
+void mixed_scene_continuity() {
+    sonar::Config config;
+    config.pose.position_m = {5, 2.5, 1.5};
+    auto front = viewer::make_wavefront(config, 0, 3, 13);
+    const double time = 9.0 / front.sound_speed_m_s;
+    auto clear = front.sample_at_time(time);
+    check(clear.points.size() > front.rays.size(), "fixture spans pool seams");
+    front.boxes.push_back({{1, 1, 1}, {2, 2, 2}});
+    const auto distant = front.sample_at_time(time);
+    check(clear.links == distant.links && clear.points.size() == distant.points.size(),
+          "distant solid cannot punch holes in folded wall seams");
+    for (std::size_t i = 0; i < clear.points.size(); ++i) {
+        near(sonar::length(clear.points[i].position_m - distant.points[i].position_m), 0,
+             "unobstructed rays agree on both tracing paths");
+    }
+
+    auto convex = viewer::make_wavefront(config, 0, 3, 1);
+    convex.boxes.push_back({{6.9, 2.4, 1.4}, {7.1, 2.6, 1.6}, 0.7, sonar::ObstacleShape::Sphere});
+    const auto spread = convex.sample_at_time(4 / convex.sound_speed_m_s);
+    check(spread.points.size() == 3 && spread.links.empty() &&
+          std::all_of(spread.points.begin(), spread.points.end(),
+                      [](const auto &p) { return p.segment_index == 1; }),
+          "keep divergent sphere reflections without drawing stretched chords");
+}
+
 void box_reflection_and_shadow() {
     sonar::Config config;
     config.obstacle_count = 1;
@@ -377,6 +461,8 @@ int main() {
         relative_transport_energy();
         extended_horizon_and_reuse();
         box_reflection_and_shadow();
+        mixed_scene_continuity();
+        diffuse_transport();
         std::cout << "PASS: full-window geometric travel, continuous reflections, wall seams, "
                      "pose, coherent transport energy, extended horizon, reuse and bounds\n";
         return 0;

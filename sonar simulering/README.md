@@ -1,5 +1,10 @@
 # Ping360 numerical sonar simulation
 
+**[Control guide](docs/controls.md)** covers each panel, how to interpret the
+image and which controls change measurements, estimates or only the display.
+Press **H** with a panel open for its section. CMake embeds the same guide
+in the viewer for offline use.
+
 Step 1 is a standalone C++17 acoustic ray tracer for a stationary sonar in a rectangular pool. It produces inspectable echo paths, return times and relative range profiles. Step 2 adds an optional raylib viewer for exploring those calculations. The calculation library retains no graphics or third-party dependencies.
 
 ![The sonar viewer during route playback, with three submerged boxes, estimated walls and XY localisation errors](docs/figures/sonar-app.png)
@@ -22,15 +27,19 @@ pattern to **Object orbit**, select the target with the object button and
 choose **Play route** to see target errors.
 
 Use **Layout** (`varied_obstacles`) to switch between fixed boxes (0),
-classic mix (1) and mixed materials (2). The mixed layouts include spheres,
+classic mix (1), mixed materials (2) and irregular mix (3). The mixed layouts include spheres,
 cylinders, plates and boxes. Mixed materials adds wider size variation,
 rotated plates and boxes, and per-object reflection and roughness.
+Irregular mix replaces some of those objects with asymmetric convex prisms.
+Their seeded footprints have four to eight sides and are shared by the ray
+intersections, the viewer and the footprint scoring.
 See [mixed benchmark results](docs/benchmarks/README.md#mixed-objects-2026-12-12).
 
-Box faces return echoes and block paths through them. **Wavefront** reflects
-from the same boxes and clips visual mesh links across box shadows. Each emitted
-front uses the obstacle positions at launch. This is a geometric view of
-specular propagation. It omits diffraction around the boxes.
+**Wavefront** uses the same collision geometry as the sonar. Each pulse keeps
+the obstacle positions from its launch. **Hide diffuse samples** hides the
+green overlay only. To change the simulated returns use the scattering
+settings. In the roughness model, `backscatter_fraction` controls the
+diffuse contribution while the specular share is set by roughness and angle.
 
 ### VS Code on Windows
 
@@ -142,9 +151,24 @@ Cyan and amber mark outward and return route segments; profile channels distingu
 
 Moving TX/RX previews a position and performs one fresh 400-angle stationary scan on release. XY is clamped inside the effective-aperture margin; height, orientation, channel and head angle remain unchanged, and the draft position is synchronized. Escape or opening overlays cancels the preview. Change height in Settings. This is a sequence of stationary poses, not vehicle motion or a localization-accuracy test.
 
-The static geometric-front API defaults to 32 × 192 rays (6144); animated emissions use a coarser 8 × 64 mesh in an ideal rectangular mirror geometry: fold `origin + direction*c*t` into the pool. Rays persist for the full one-way `max_range_m/c` window regardless of material energy or echo-contact budget; wall-crossing seam vertices keep neighboring patches connected without false chords across walls. Playback maps the physical view window to an adjustable display cycle. This is geometry, not pressure, FDTD, interference, diffuse branching or particle/bubble-scattered fronts; it carries no acoustic amplitude model and is separate from the predicted received echoes. The API permits up to 262144 rays.
+The static geometric front uses 32 × 192 rays by default and animated emissions use 8 × 64.
+Specular geometry persists for the one-way `max_range_m/c` display window independently
+of the receiver contact limit. The first convex reflection uses a near-normal
+spreading approximation in two dimensions for spheres and one for cylinder sides.
+It leaves flat surfaces and caps unchanged.
 
-The default view keeps the two large comparison panels; open `Profile`, `Details` or `Settings` as needed. The header's `Display` drawer opens over the left scene, keeping the sonar image visible, and contains Gain/Span, All returns and Particle markers. The lower panel has tabs for Play, Playback settings and Coords. `Help` (H) explains beam/range conventions and direct versus multipath examples. `Display` → `Particle markers` hides only background cloud markers in all geometry views; it leaves particle physics, sonar image and selected particle returns intact. `Play 360 scan` rotates the stationary head independently at an illustrative default 40 grad/s (10 seconds/revolution), adjustable with speed buttons. Manual angle/image selection pauses scanning. Pulse playback loops independently by default; pausing it freezes displayed fronts while heading rotation remains separately controlled. These are display clocks, not Ping360 hardware timing.
+Green samples illustrate one diffuse leg from up to five rays at their first
+three contacts. Each contact uses 64 fixed directions over the water-facing
+hemisphere with normalized cosine weights. Each sample stops at the next solid
+or pool surface. During single-pulse playback, **Centre hit** reports the
+latest sampled centre-column contact and its local energy split. **Other**
+includes absorption at the surface and energy outside the two modeled shares.
+The readout excludes travel loss and receiver capture. Diffuse dots use a
+90 dB display span for visibility. Their brightness cannot be compared directly
+with the 60 dB specular mesh. These overlays do not feed the estimator.
+The model omits phase interference, diffraction and recursive diffuse branches.
+
+The default view keeps the two large comparison panels; open `Profile`, `Details` or `Settings` as needed. The header's `Display` drawer opens over the left scene, keeping the sonar image visible, and contains Gain/Span, Noise filter, All returns and Particle markers. The lower panel has tabs for Play, Playback settings and Coords. `Help` (H) explains beam/range conventions and direct versus multipath examples. `Display` → `Particle markers` hides only background cloud markers in all geometry views; it leaves particle physics, sonar image and selected particle returns intact. `Play 360 scan` rotates the stationary head independently at an illustrative default 40 grad/s (10 seconds/revolution), adjustable with speed buttons. Manual angle/image selection pauses scanning. Pulse playback loops independently by default; pausing it freezes displayed fronts while heading rotation remains separately controlled. These are display clocks, not Ping360 hardware timing.
 
 `SONAR_BUILD_VIEWER` defaults to `OFF`, keeping ordinary CLI builds free of raylib downloads and C-compiler requirements. The helper's `View` action turns it on; other build actions, including `Test`, turn it off and run the three CLI/core tests. To build and test the viewer manually, use the tool environment from the CLion/manual section and run these commands **inside this folder**:
 
@@ -159,7 +183,7 @@ With the viewer enabled, CTest runs seven entries, including viewer-state and ge
 
 `Playback settings` offers Loop (default on), a 1–30 s display cycle, Auto or 1–100 ms physical view window, and optional relative-energy fading. View duration never changes receiver range. TX width is a 1–1000 µs draft value requiring Apply; unlike display speed, it changes the simulated pulse. Fading is an illustrative transport proxy, not a pressure solution. During a 360 scan, up to 32 immutable emission snapshots retain their launch heading/geometry and age independently at an illustrative rate (at most four emissions per display second), rather than bending old fronts with the rotating head.
 
-`Raw returns` / `Estimated pool` compare the combined signal with a first-pass rectangular, level-scan prior. The estimator receives only 400 combined intensity profiles and acquisition widths, not pool dimensions, pose, echo kinds or ray paths. Estimated display retains supported measured bins and draws white candidate wall sections with the same gain/span; it may return partial walls or fall back to raw data. Long pulses, missing returns, tilt and coherent rectangular ghosts can mislead it. The former three-section result belongs to revision 0404a97. Current Balanced filtering returned four centred offsets near 4.97/4.97/2.47/2.47 m versus 5/5/2.5/2.5 m truth; at XY=(2,1.5), offsets were near 7.97/1.97/3.46/1.47 m. Strict omitted the weak far wall in that example. These are fixture results, not general accuracy. This is not validated localization or a general multipath classifier.
+`Raw returns` / `Estimated pool` compare the combined signal with a first-pass rectangular, level-scan prior. The viewer supplies combined profiles, acquisition widths and known pool length and width. The fit checks opposing wall spacing against those dimensions. Timed sweeps also supply simulated relative poses. The fit has no echo labels or ray paths. Estimated display retains supported measured bins and draws white candidate wall sections with the same gain/span; it may return partial walls or fall back to raw data. Long pulses, missing returns, tilt and coherent rectangular ghosts can mislead it. The former three-section result belongs to revision 0404a97. Current Balanced filtering returned four centred offsets near 4.97/4.97/2.47/2.47 m versus 5/5/2.5/2.5 m truth; at XY=(2,1.5), offsets were near 7.97/1.97/3.46/1.47 m. Strict omitted the weak far wall in that example. These are fixture results, not general accuracy. This is not validated localization or a general multipath classifier.
 
 Estimated-pool `Relaxed`, `Balanced` (default) and `Strict` change evidence thresholds and mask width on cached scans, leaving acquisition and gain unchanged. Candidate ranking tolerates small gaps/disjoint support runs; it still retains substantial multipath at the same range and is not equivalent to multipath classification. `Coords` compares TX displacement from the pool centre in inferred wall-aligned axes chosen closest to local XY. Opposing wall pairs are required; unavailable axes show `?`. Truth is projected separately for comparison. This is not an absolute room position or persistent map.
 
@@ -209,8 +233,27 @@ simulated calibration takes about two seconds at 16×, plus computation time.
 
 ### Receiver effects
 
-Under **Settings → Receiver**, choose **Try receiver effects** and **Apply draft**.
-Use **Return profile: shaped** to add a causal 60 µs envelope response. It spreads
+Under **Settings → Receiver**, choose **8-bit trial** and **Apply draft**.
+The [Ping360 protocol](https://docs.bluerobotics.com/ping-protocol/pingmessage-ping360/)
+reports byte intensities. The trial uses an experimental logarithmic transfer
+curve with a floor of `receiver_floor=2e-14` and `receiver_span_db=70`.
+After pulse shaping, weaker bins become zero, in-range bins use codes 1–255
+and stronger bins saturate at 255. The viewer and estimator use the decoded
+energy. Diagnostic channels share the same scale factor. The geometric echo
+list remains available even for arrivals below threshold. Set the span to
+zero to bypass quantization (default). The trial also enables beam taper.
+The floor, span and transfer curve are assumptions pending hardware data.
+
+**Display → Noise filter** changes only **Raw returns → All** and both
+**Compare motion** images. Switch between **Off** (default), **Light** and
+**Strong** on a frozen scan. For each ping the renderer subtracts 1.5 or 3
+times the lower quartile of positive combined intensities outside the blind
+zone, before gain, inversion or reprojection. It skips sparse pings with
+fewer than 16 positive samples or less than 5% coverage. Strong filtering
+can hide weak objects. Profiles, estimates, scores and CSVs retain the
+original measurements. Launch with `--denoise` to preview Strong.
+
+Use **Shaped pulse** to add a causal 60 µs envelope response. It spreads
 the same mixed signal over later range samples and correlates adjacent noise
 samples when noise is enabled. Use **Raw returns → All** and **Profile** to
 inspect it. `receiver_pulse_shaping=1` enables it in a configuration file.
@@ -229,7 +272,7 @@ stress-test settings. They modulate energy after tracing. The model leaves the
 water background and particle channel unchanged during speckle modulation and omits coherent phase and
 measured Ping360 electronics. The estimator sees combined profiles and
 estimates a noise floor from them. Live-test CSVs record these settings per row.
-At an unchanged pose and scene, if changing receiver effects reduces wall
+With digitization disabled and an unchanged pose and scene, if changing receiver effects reduces wall
 support or causes a large position jump, **Estimated pool** can hold the last
 accepted wall fit and apply it to the new samples. The viewer labels this
 **Previous walls**. These rows are marked `held_walls` in live tests and do
@@ -301,11 +344,11 @@ whether the masked fit recovered a position.
 ### Coordinates and accuracy
 
 Open the **Coords** tab in the lower panel for estimated and simulated sonar coordinates, current position
-error and the mean over the current scene. For boxes, green crosses mark the
-simulated centres and lines connect them to their matched tracks. The panel
-shows individual XY errors, scene mean and worst errors, and the number of
-unmatched tracks. Values below 1 m are displayed in centimetres. Scoring includes visible remembered tracks and
-matches each simulated box at most once per scan. A reflection from the face
+error and the mean over the current scene. **Scan** scores current object
+candidates even while paused. **Tracks** scores established tracks including
+visible remembered tracks. Live-test summaries still use tracks. Green crosses
+mark simulated centres and lines connect them to matches in the selected set.
+Scoring matches each simulated object at most once per scan. A reflection from the face
 of a box can be offset from its centre even when the echo itself is correct.
 
 ### Live tests
@@ -346,6 +389,7 @@ Edit [examples/pool.cfg](examples/pool.cfg). The format is `key=value`, with `#`
 | `horizontal_rays`, `vertical_rays` | Fan quadrature counts, each 1–101; product at most 1024. Defaults 3 × 11. |
 | `max_outward_hits`, `range_samples` | Contact budget 1–16 (outward in reciprocal mode, total in receiver_paths); 200–1200 range bins. Defaults 4 and 600. |
 | `return_model`, `receiver_radius_m`, `return_reflections` | `reciprocal` (API default) or `receiver_paths`; effective radius 0.0001–0.5 m, strictly within pool clearance in receiver-path mode; 0 or 1 diffuse-return wall reflection (default 1). |
+| `edge_diffraction` | 0 (default) or 1. In receiver paths, try a single edge on blocked diffuse return legs. |
 | `surface_model`, `frequency_hz`, `surface_roughness_m` | `legacy` or `roughness`; frequency 500000–1000000 Hz and RMS roughness 0–0.01 m. API defaults: legacy, 750000 Hz, 0.0002 m. |
 | `water_backscatter_per_m` | Uniform relative volume backscatter coefficient in 1/m, from 0 to 1. API default 0, example 1e-8. |
 | `water_current_x_m_s`, `water_current_y_m_s`, `water_time_s` | Horizontal flow along pool axes (each −1 to 1 m/s) and snapshot time (0–3600 s). Defaults are zero. |
@@ -439,7 +483,14 @@ Receiver-route/movement revision `6b26359` built without warnings on Windows GCC
 
 Frozen-emission/playback and Estimated-pool implementation `0404a97`, checked on 2026-11-25 passed 6/6 CTest in the optimized `build-vscode` build. Its historical screenshot showed three candidate sections; the later Balanced example described above supersedes that result. This is historical evidence; the current test count is seven. This check does not establish field accuracy or complete GUI input coverage.
 
-These are numerical/software checks, not pool or hardware validation. The bounded receiver connections do not enumerate every asymmetric or specular route; interference, diffraction, side lobes, resolved rough geometry and electronics remain absent. Frequency affects only the roughness heuristic; no wave field or hardware protocol is solved. Real-data classification, scan motion and calibration remain unverified.
+**Settings → Scatter → Diffraction** tries the shortest visible detour via
+one edge of the first blocking box, plate or prism on a diffuse return to
+the receiver. The path uses the detour length for timing. Attenuation adapts
+the [ITU-R P.526 single knife-edge approximation](https://www.itu.int/dms_pubrec/itu-r/rec/p/R-REC-P.526-16-202511-I%21%21PDF-E.pdf#page=22)
+as an uncalibrated shadow model. Inspect these paths in Ray paths. The
+outgoing wavefront, smooth curved blockers and multiple-edge paths are
+outside this approximation. The model omits coherent interference and
+measured electronics. Numerical checks cannot establish pool accuracy.
 
 Step 2 provides the educational viewer and a small draft configuration panel. Synthetic IMU/DVL data, sensor fusion and further simulation work remain later steps; advancement is controlled by the user.
 

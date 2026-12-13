@@ -146,90 +146,250 @@ void append_folded_chord(WavefrontFrame &frame, std::size_t first, std::size_t s
     frame.links.emplace_back(last, second);
 }
 
-void sample_box_scene(const GeometricWavefront &geometry, double traveled_m, WavefrontFrame &frame) {
-    // Shared collision geometry gives the front the same box shadows and contacts
-    // as the echo paths. Keep separate front patches after different reflections.
-    constexpr unsigned contact_limit = 512;
-    std::vector<std::uint64_t> paths;
-    paths.reserve(geometry.rays.size());
-    for (const auto &ray : geometry.rays) {
-        auto position = geometry.origin_m;
-        auto direction = ray.direction;
-        double remaining = traveled_m;
-        double box_survival = 1;
-        double log_survival = 0;
-        bool curved_contact = false;
-        const auto coherence = [&](const sonar::RayContact &contact, double mu) {
-            return geometry.settings.surface_model == sonar::SurfaceModel::Legacy &&
-                   contact.obstacle_roughness_m < 0
-                ? 1 - geometry.settings.backscatter_fraction
-                : sonar::contact_surface_response(geometry.settings, contact, mu).coherent_share;
-        };
-        std::uint64_t path = 14695981039346656037ULL;
-        unsigned segment = 0;
-        while (remaining > 0 && segment < contact_limit) {
-            const auto contact =
-                sonar::next_contact(position, direction, geometry.pool, geometry.boxes);
-            if (contact.distance_m > remaining) {
-                position = position + direction * remaining;
-                remaining = 0;
-                break;
+// The first convex contact expands a ray bundle in one (cylinder) or
+// two (sphere) transverse directions. Paraxial approximation about normal
+// incidence. At equal outgoing and incoming distances this gives the same
+// 1 + distance/radius correction as the single specular receiver path.
+struct ConvexSpread {
+    double inbound_m{};
+    double radius_m{};
+    bool sphere{};
+
+    double factor(double distance_m) const {
+        if (radius_m == 0 || distance_m <= inbound_m) return 1;
+        const double ratio = 1 + 2 * inbound_m * (distance_m - inbound_m) / (radius_m * distance_m);
+        return sphere ? 1 / (ratio * ratio) : 1 / ratio;
+    }
+};
+
+sonar::Vec3 cross(sonar::Vec3 a, sonar::Vec3 b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+
+// Equal solid angle cells with weights proportional to cosine. The midpoint
+// cosines sum to N/2. Keep the directions fixed so replay and scrubbing agree.
+const auto &hemisphere() {
+    static const auto directions = [] {
+        std::array<sonar::Vec3, diffuse_directions> result{};
+        constexpr double golden_angle = 2.399963229728653;
+        for (unsigned i = 0; i < diffuse_directions; ++i) {
+            const double z = (i + 0.5) / diffuse_directions;
+            const double r = std::sqrt(1 - z * z);
+            result[i] = {r * std::cos(i * golden_angle), r * std::sin(i * golden_angle), z};
+        }
+        return result;
+    }();
+    return directions;
+}
+
+void scatter(const GeometricWavefront &front, const sonar::RayContact &hit, sonar::Vec3 incoming,
+             double remaining, double incident, WavefrontFrame &frame, unsigned centre_contact) {
+    // At simultaneous edge contacts there is no single scattering normal.
+    if (hit.mask & (hit.mask - 1)) return;
+    auto normal = hit.curved_normal;
+    if (hit.mask) {
+        const unsigned axis = static_cast<unsigned>(hit.primary) / 2;
+        const double sign = coordinate(incoming, axis) > 0 ? -1.0 : 1.0;
+        normal = axis == 0 ? sonar::Vec3{sign, 0, 0}
+               : axis == 1 ? sonar::Vec3{0, sign, 0} : sonar::Vec3{0, 0, sign};
+    }
+    if (incident <= 0) return;
+    const double mu = -sonar::dot(incoming, normal);
+    const double fraction = sonar::diffuse_fraction(front.settings, front.pool, hit, mu);
+    if (centre_contact) {
+        const auto &pool = front.pool;
+        const double material = hit.obstacle_id ? hit.obstacle_reflection
+            : hit.primary == sonar::Surface::Floor ? pool.floor_reflection
+            : hit.primary == sonar::Surface::WaterSurface ? pool.surface_reflection : pool.wall_reflection;
+        const double coherent = front.settings.surface_model == sonar::SurfaceModel::Legacy &&
+                                hit.obstacle_roughness_m < 0
+            ? 1 - front.settings.backscatter_fraction
+            : sonar::contact_surface_response(front.settings, hit, mu).coherent_share;
+        frame.centre_split = ContactSplit{centre_contact, material * coherent, fraction};
+    }
+    if (fraction <= 0) return;
+    const auto basis = cross(normal, std::abs(normal.z) < 0.9 ? sonar::Vec3{0, 0, 1}
+                                                             : sonar::Vec3{0, 1, 0});
+    const auto u = basis * (1 / sonar::length(basis));
+    const auto v = cross(normal, u);
+    const double energy = incident * fraction * std::exp(-front.absorption_per_m * remaining) /
+                          std::max(1.0, remaining * remaining);
+    for (const auto &p : hemisphere()) {
+        const auto direction = u * p.x + v * p.y + normal * p.z;
+        const auto stop = sonar::next_contact(hit.position_m, direction, front.pool, front.boxes);
+        if (remaining <= stop.distance_m) {
+            frame.diffuse.push_back({hit.position_m + direction * remaining,
+                                     energy * (2 * p.z / diffuse_directions)});
+        }
+    }
+}
+
+constexpr unsigned contact_limit = 512;
+struct History {
+    std::uint64_t path;
+    bool hit_object;
+};
+
+// Five representative elevations on the central column, independent of
+// image resolution. They are examples, not an integral over the transmit fan.
+bool diffuse_probe(const GeometricWavefront &geometry, const WavefrontRay &ray) {
+    const auto n = geometry.vertical_rays;
+    const auto v = ray.ray_id % n;
+    return ray.ray_id / n == geometry.horizontal_rays / 2 &&
+           (v == n / 10 || v == 3 * n / 10 || v == n / 2 || v == 7 * n / 10 || v == 9 * n / 10);
+}
+
+History trace_front_ray(const GeometricWavefront &geometry, const WavefrontRay &ray,
+                        double traveled_m, WavefrontFrame &frame, bool diffuse) {
+    ConvexSpread spread;
+    auto position = geometry.origin_m;
+    auto direction = ray.direction;
+    double remaining = traveled_m;
+    double box_survival = 1;
+    double log_survival = 0;
+    bool curved_contact = false;
+    bool hit_object = false;
+    const auto coherence = [&](const sonar::RayContact &contact, double mu) {
+        return geometry.settings.surface_model == sonar::SurfaceModel::Legacy &&
+               contact.obstacle_roughness_m < 0
+            ? 1 - geometry.settings.backscatter_fraction
+            : sonar::contact_surface_response(geometry.settings, contact, mu).coherent_share;
+    };
+    std::uint64_t path = 14695981039346656037ULL;
+    unsigned segment = 0;
+    while (remaining > 0 && segment < contact_limit) {
+        const auto contact =
+            sonar::next_contact(position, direction, geometry.pool, geometry.boxes);
+        if (contact.distance_m > remaining) {
+            position = position + direction * remaining;
+            remaining = 0;
+            break;
+        }
+        position = contact.position_m;
+        remaining -= contact.distance_m;
+        ++segment;
+        const double inbound = traveled_m - remaining;
+        if (diffuse && segment <= 3) {
+            const double incident = ray.launch_gain * box_survival * spread.factor(inbound) *
+                std::exp(log_survival - geometry.absorption_per_m * inbound) /
+                std::max(1.0, inbound * inbound);
+            const bool centre = ray.ray_id % geometry.vertical_rays == geometry.vertical_rays / 2;
+            scatter(geometry, contact, direction, remaining, incident, frame, centre ? segment : 0);
+        }
+        if (geometry.boxes.empty() && segment == 3) return {};
+        hit_object |= contact.obstacle_id != 0;
+        // A zero mask covers rotated faces, cylinder rims and spheres.
+        // Keep separate reflecting surfaces separate even on the same solid.
+        unsigned surface = contact.mask;
+        if (!surface) {
+            surface = 64 + static_cast<unsigned>(contact.primary);
+            const auto &box = geometry.boxes[contact.obstacle_id - 1];
+            if (contact.facet) surface = 80 + contact.facet;
+            const bool sphere = box.shape == sonar::ObstacleShape::Sphere;
+            const bool cylinder = box.shape == sonar::ObstacleShape::Cylinder;
+            if (spread.radius_m == 0 && (sphere || (cylinder && contact.curved_normal.z == 0))) {
+                spread = {inbound, (box.max_m.x - box.min_m.x) / 2, sphere};
             }
-            position = contact.position_m;
-            remaining -= contact.distance_m;
-            ++segment;
-            path = (path ^ ((static_cast<std::uint64_t>(contact.obstacle_id) << 6) | contact.mask)) *
-                   1099511628211ULL;
-            if (contact.mask == 0) {
-                const double mu = sonar::dot(direction, contact.curved_normal);
-                box_survival *= contact.obstacle_reflection * coherence(contact, std::abs(mu));
-                direction = sonar::reflect(direction, contact.curved_normal);
-                curved_contact = true;
-            }
-            for (unsigned face = 0; face < 6; ++face) {
-                if (!(contact.mask & (1U << face))) {
-                    continue;
-                }
-                // Incidence is unchanged by axis-aligned reflections. Reuse the
-                // wall/roughness weights; box faces use the box material instead.
-                if (curved_contact) {
-                    const double material = contact.obstacle_id ? contact.obstacle_reflection
-                        : face == 4 ? geometry.pool.floor_reflection
-                        : face == 5 ? geometry.pool.surface_reflection : geometry.pool.wall_reflection;
-                    box_survival *= material * coherence(contact, std::abs(coordinate(direction, face / 2)));
-                } else if (contact.obstacle_id) {
-                    const double share = contact.obstacle_roughness_m < 0 ? ray.coherent[face / 2]
-                        : coherence(contact, std::abs(coordinate(direction, face / 2)));
-                    box_survival *= contact.obstacle_reflection * share;
-                } else {
-                    log_survival += ray.log_face_survival[face];
-                }
-                if (face < 2) {
-                    direction.x = -direction.x;
-                } else if (face < 4) {
-                    direction.y = -direction.y;
-                } else {
-                    direction.z = -direction.z;
-                }
+            if (cylinder) {
+                surface = contact.curved_normal.z > 0 ? 70 : contact.curved_normal.z < 0 ? 71 : 72;
             }
         }
-        const double range = std::max(1.0, traveled_m);
-        const double energy = remaining > 0 ? 0
-            : ray.launch_gain * box_survival *
-                std::exp(log_survival - geometry.absorption_per_m * traveled_m) /
-                (range * range);
-        paths.push_back(path);
-        frame.points.push_back({ray.ray_id, ray.ray_id / geometry.vertical_rays,
-                                ray.ray_id % geometry.vertical_rays, segment, position,
-                                remaining > 0 ? sonar::Vec3{} : direction, energy});
+        path = (path ^ ((static_cast<std::uint64_t>(contact.obstacle_id) << 8) | surface)) *
+               1099511628211ULL;
+        if (contact.mask == 0) {
+            const double mu = sonar::dot(direction, contact.curved_normal);
+            box_survival *= contact.obstacle_reflection * coherence(contact, std::abs(mu));
+            direction = sonar::reflect(direction, contact.curved_normal);
+            curved_contact = true;
+        }
+        for (unsigned face = 0; face < 6; ++face) {
+            if (!(contact.mask & (1U << face))) {
+                continue;
+            }
+            // Incidence is unchanged by axis-aligned reflections. Reuse the
+            // wall/roughness weights; box faces use the box material instead.
+            if (curved_contact) {
+                const double material = contact.obstacle_id ? contact.obstacle_reflection
+                    : face == 4 ? geometry.pool.floor_reflection
+                    : face == 5 ? geometry.pool.surface_reflection : geometry.pool.wall_reflection;
+                box_survival *= material * coherence(contact, std::abs(coordinate(direction, face / 2)));
+            } else if (contact.obstacle_id) {
+                const double share = contact.obstacle_roughness_m < 0 ? ray.coherent[face / 2]
+                    : coherence(contact, std::abs(coordinate(direction, face / 2)));
+                box_survival *= contact.obstacle_reflection * share;
+            } else {
+                log_survival += ray.log_face_survival[face];
+            }
+            if (face < 2) {
+                direction.x = -direction.x;
+            } else if (face < 4) {
+                direction.y = -direction.y;
+            } else {
+                direction.z = -direction.z;
+            }
+        }
     }
+    if (geometry.boxes.empty()) return {};
+    const double range = std::max(1.0, traveled_m);
+    const double energy = remaining > 0 ? 0
+        : ray.launch_gain * box_survival * spread.factor(traveled_m) *
+            std::exp(log_survival - geometry.absorption_per_m * traveled_m) / (range * range);
+    frame.points.push_back({ray.ray_id, ray.ray_id / geometry.vertical_rays,
+                            ray.ray_id % geometry.vertical_rays, segment, position,
+                            remaining > 0 ? sonar::Vec3{} : direction, energy});
+    return {path, hit_object};
+}
+
+void sample_box_scene(const GeometricWavefront &geometry, double traveled_m, WavefrontFrame &frame,
+                      bool diffuse) {
+    std::vector<History> paths;
+    paths.reserve(geometry.rays.size());
+    for (const auto &ray : geometry.rays) {
+        paths.push_back(trace_front_ray(geometry, ray, traveled_m, frame,
+                                        diffuse && diffuse_probe(geometry, ray)));
+    }
+    const auto blocked = [&](std::size_t a, std::size_t b) {
+        const auto x = frame.points[a].position_m, y = frame.points[b].position_m;
+        return sonar::obstacle_blocks_segment(geometry.boxes, x, y) ||
+               sonar::obstacle_blocks_segment(geometry.boxes, y, x);
+    };
+    std::vector<double> splits;
     const auto link = [&](std::size_t a, std::size_t b) {
         const auto &first = frame.points[a];
         const auto &second = frame.points[b];
-        if (first.segment_index == second.segment_index && first.segment_index < contact_limit &&
-            paths[a] == paths[b] &&
-            !sonar::obstacle_blocks_segment(geometry.boxes, first.position_m, second.position_m) &&
-            !sonar::obstacle_blocks_segment(geometry.boxes, second.position_m, first.position_m)) {
+        if (first.segment_index >= contact_limit || second.segment_index >= contact_limit) {
+            return;
+        }
+        if (paths[a].path != paths[b].path || first.segment_index != second.segment_index) {
+            if (paths[a].hit_object || paths[b].hit_object) {
+                return;
+            }
+            // Pool-only rays can meet at a floor, ceiling or wall even if the
+            // scene contains objects elsewhere. Check every folded piece.
+            const auto old_links = frame.links.size(), old_points = frame.points.size();
+            append_folded_chord(frame, a, b,
+                                geometry.origin_m + geometry.rays[a].direction * traveled_m,
+                                geometry.origin_m + geometry.rays[b].direction * traveled_m,
+                                geometry.dimensions_m, splits);
+            for (auto i = old_links; i < frame.links.size(); ++i) {
+                if (blocked(frame.links[i].first, frame.links[i].second)) {
+                    frame.links.resize(old_links);
+                    frame.points.resize(old_points);
+                    break;
+                }
+            }
+            return;
+        }
+        if (paths[a].hit_object) {
+            // Convex reflections can magnify one grid interval into a long
+            // chord through empty space. Do not draw that unresolved span.
+            const auto gap = first.position_m - second.position_m;
+            const auto spacing = (geometry.rays[a].direction - geometry.rays[b].direction) * traveled_m;
+            if (sonar::dot(gap, gap) > 36 * sonar::dot(spacing, spacing) + 1e-16) {
+                return;
+            }
+        }
+        if (!blocked(a, b)) {
             frame.links.emplace_back(a, b);
         }
     };
@@ -312,13 +472,16 @@ WavefrontFrame GeometricWavefront::sample_at_time(double time_s, double horizon_
     return frame;
 }
 
-void GeometricWavefront::sample_into(double time_s, WavefrontFrame &frame, double horizon_s) const {
+void GeometricWavefront::sample_into(double time_s, WavefrontFrame &frame, double horizon_s,
+                                    bool include_diffuse) const {
     if (!std::isfinite(time_s) || time_s < 0) {
         throw std::invalid_argument("geometric wavefront time must be finite and nonnegative");
     }
     const double duration = duration_s(horizon_s);
     frame.points.clear();
     frame.links.clear();
+    frame.diffuse.clear();
+    frame.centre_split.reset();
     if (time_s > duration) {
         return;
     }
@@ -326,11 +489,14 @@ void GeometricWavefront::sample_into(double time_s, WavefrontFrame &frame, doubl
     frame.points.reserve(rays.size());
     frame.links.reserve(2 * rays.size());
     if (!boxes.empty()) {
-        sample_box_scene(*this, traveled_m, frame);
+        sample_box_scene(*this, traveled_m, frame, include_diffuse);
         return;
     }
     std::vector<std::array<int, 3>> cells(rays.size());
     for (const auto &ray : rays) {
+        if (include_diffuse && diffuse_probe(*this, ray)) {
+            trace_front_ray(*this, ray, traveled_m, frame, true);
+        }
         const auto position = origin_m + ray.direction * traveled_m;
         frame.points.push_back({ray.ray_id,
                                 ray.ray_id / vertical_rays,

@@ -489,6 +489,15 @@ void object_persistence_and_wall_masks() {
 int main() {
     try {
         rectangle_and_opaque_channels();
+        {
+            RectangleFixture fixture;
+            fixture.distances = {10, 11, 12, 13};
+            auto scan = synthetic(fixture, 0.03, false, false);
+            for (auto &profile : scan) {
+                for (unsigned i = 0; i < 30; ++i) profile[40 + 4 * i].receiver_noise = 1e-3;
+            }
+            check_fixture(viewer::infer_pool(scan), fixture, 0.15);
+        }
         abstention_and_long_pulse();
         configurable_strength_and_disjoint_runs();
         olympic_pool_with_particle_clutter();

@@ -141,7 +141,42 @@ Hit curved_obstacle_hit(Vec3 origin, Vec3 direction, const ObstacleBox &box, uns
     return hit;
 }
 
+Vec3 rim_normal(const std::vector<Vec3> &rim, std::size_t i) {
+    const auto edge = rim[(i + 1) % rim.size()] - rim[i];
+    return Vec3{edge.y, -edge.x, 0} * (1 / length(edge));
+}
+
+Hit prism_hit(Vec3 origin, Vec3 direction, const ObstacleBox &box, unsigned id) {
+    // Clip the ray interval against each outward-facing half-space.
+    Hit miss{{}, std::numeric_limits<double>::infinity()};
+    double entry = -miss.distance_m, exit = miss.distance_m;
+    Vec3 normal{};
+    unsigned facet = 0;
+    const auto n = static_cast<unsigned>(box.rim.size());
+    for (unsigned i = 0; i < n + 2; ++i) {
+        const auto axis = i < n ? rim_normal(box.rim, i) : Vec3{0, 0, i == n ? -1.0 : 1.0};
+        const auto point = i < n ? box.rim[i] : i == n ? box.min_m : box.max_m;
+        const double speed = dot(direction, axis), gap = dot(point - origin, axis);
+        if (std::abs(speed) < 1e-14) {
+            if (gap <= 1e-10) return miss;
+            continue;
+        }
+        const double t = gap / speed;
+        if (speed < 0 && t > entry) {
+            entry = t;
+            normal = axis;
+            facet = i + 1;
+        }
+        if (speed > 0) exit = std::min(t, exit);
+        if (entry >= exit) return miss;
+    }
+    if (entry < -1e-10 || exit <= std::max(0.0, entry) + 1e-10) return miss;
+    entry = std::max(0.0, entry);
+    return {origin + direction * entry, entry, 0, {}, id, box.reflection, normal, box.roughness_m, facet};
+}
+
 Hit obstacle_hit(Vec3 origin, Vec3 direction, const ObstacleBox &box, unsigned id) {
+    if (box.shape == ObstacleShape::Prism) return prism_hit(origin, direction, box, id);
     if (box.shape == ObstacleShape::Sphere || box.shape == ObstacleShape::Cylinder) {
         return curved_obstacle_hit(origin, direction, box, id);
     }
@@ -187,6 +222,33 @@ Hit obstacle_hit(Vec3 origin, Vec3 direction, const ObstacleBox &box, unsigned i
             static_cast<Surface>(face), id, box.reflection, {}, box.roughness_m};
 }
 
+// Reject disjoint segments before doing local-space, slab or quadratic work.
+// Yaw can swap the long and short extents of a thin plate. The horizontal
+// half-sum bounds both rotated projections for every yaw.
+struct SegmentBounds {
+    Vec3 lo, hi;
+
+    SegmentBounds(Vec3 a, Vec3 b)
+        : lo{std::min(a.x, b.x), std::min(a.y, b.y), std::min(a.z, b.z)},
+          hi{std::max(a.x, b.x), std::max(a.y, b.y), std::max(a.z, b.z)} {}
+
+    bool overlaps(const ObstacleBox &box) const {
+        constexpr double pad = 1e-9;
+        if (lo.z > box.max_m.z + pad || hi.z < box.min_m.z - pad) {
+            return false;
+        }
+        if (box.yaw_cos == 1 && box.yaw_sin == 0) {
+            return lo.x <= box.max_m.x + pad && hi.x >= box.min_m.x - pad &&
+                   lo.y <= box.max_m.y + pad && hi.y >= box.min_m.y - pad;
+        }
+        const auto center = (box.min_m + box.max_m) * 0.5;
+        const auto half = box.max_m - center;
+        const double radius = half.x + half.y + pad;
+        return lo.x <= center.x + radius && hi.x >= center.x - radius &&
+               lo.y <= center.y + radius && hi.y >= center.y - radius;
+    }
+};
+
 } // namespace
 
 Vec3 rotate_obstacle_offset(const ObstacleBox &box, Vec3 v) {
@@ -198,7 +260,11 @@ RayContact next_contact(Vec3 origin, Vec3 direction, const Pool &pool,
                         const std::vector<ObstacleBox> &boxes) {
     auto nearest = pool_hit(origin, direction, pool);
     if (!boxes.empty()) {
+        const SegmentBounds bounds(origin, nearest.position_m);
         for (unsigned index = 0; index < boxes.size(); ++index) {
+            if (!bounds.overlaps(boxes[index])) {
+                continue;
+            }
             const auto hit = obstacle_hit(origin, direction, boxes[index], index + 1);
             if (hit.distance_m < nearest.distance_m) {
                 nearest = hit;
@@ -218,8 +284,10 @@ bool obstacle_blocks_segment(const std::vector<ObstacleBox> &boxes, Vec3 start, 
         return false;
     }
     const auto direction = delta * (1 / distance);
+    const SegmentBounds bounds(start, end);
     for (unsigned index = 0; index < boxes.size(); ++index) {
-        if (obstacle_hit(start, direction, boxes[index], index + 1).distance_m < distance - 1e-9) {
+        if (bounds.overlaps(boxes[index]) &&
+            obstacle_hit(start, direction, boxes[index], index + 1).distance_m < distance - 1e-9) {
             return true;
         }
     }
@@ -498,7 +566,15 @@ void receive_single_wall_specular(const Config &config, const std::vector<Obstac
     }
     for (unsigned index = 0; index < boxes.size(); ++index) {
         const auto &solid = boxes[index];
-        const unsigned ray = first_ray_id + 6 + 6 * index;
+        const unsigned ray = first_ray_id + 6 + (config.varied_obstacles == 3 ? 12 : 6) * index;
+        if (solid.shape == ObstacleShape::Prism) {
+            for (unsigned i = 0; i < solid.rim.size(); ++i) {
+                receive(rim_normal(solid.rim, i) * -1, ray + i, index + 1);
+            }
+            receive({0, 0, 1}, ray + 10, index + 1);
+            receive({0, 0, -1}, ray + 11, index + 1);
+            continue;
+        }
         if (solid.shape != ObstacleShape::Sphere && solid.shape != ObstacleShape::Cylinder) {
             if (solid.yaw_sin != 0 || solid.yaw_cos != 1) {
                 for (unsigned face = 0; face < 6; ++face) {
@@ -555,6 +631,60 @@ bool image_connection(Vec3 scatter, unsigned face, const Config &config, Vec3 &c
     return true;
 }
 
+// On a blocked diffuse return consider one visible sharp edge. The minimum
+// broken path along an edge follows by unfolding the two normal distances.
+struct EdgeReturn {
+    Vec3 point;
+    unsigned id{};
+    double distance{std::numeric_limits<double>::infinity()};
+    double transmission{};
+};
+
+EdgeReturn edge_return(const Config &config, const std::vector<ObstacleBox> &boxes,
+                       Vec3 source, Vec3 normal, unsigned heading) {
+    EdgeReturn best;
+    const auto rx = config.pose.position_m;
+    const double direct = length(source - rx);
+    const auto block = next_contact(rx, (source - rx) * (1 / direct), config.pool, boxes);
+    if (!block.obstacle_id || block.distance_m >= direct - 1e-9) return best;
+    const auto &box = boxes[block.obstacle_id - 1];
+    if (box.shape == ObstacleShape::Sphere || box.shape == ObstacleShape::Cylinder) return best;
+    const auto edge = [&](Vec3 start, Vec3 end) {
+        const double span = length(end - start);
+        const auto axis = (end - start) * (1 / span);
+        const double a = dot(source - start, axis), b = dot(rx - start, axis);
+        const double da = length(source - start - axis * a), db = length(rx - start - axis * b);
+        if (da + db < 1e-10) return;
+        const auto p = start + axis * std::clamp((a * db + b * da) / (da + db), 0.0, span);
+        const double path = length(p - source) + length(p - rx);
+        if (path >= best.distance || dot(p - source, normal) <= 1e-10 ||
+            receiver_gain(p - rx, config, heading) <= 0 ||
+            obstacle_blocks_segment(boxes, source, p) || obstacle_blocks_segment(boxes, rx, p)) return;
+        // ITU-R P.526 single knife-edge fit used as a scalar shadow proxy.
+        // v^2 ~= 4 * path excess / wavelength. No phase or wedge impedance.
+        const double wavelength = config.settings.sound_speed_m_s / config.settings.frequency_hz;
+        const double x = 2 * std::sqrt(std::max(0.0, path - direct) / wavelength) - 0.1;
+        const double loss_db = 6.9 + 20 * std::log10(std::hypot(1.0, x) + x);
+        best = {p, block.obstacle_id, path, std::pow(10.0, -loss_db / 10)};
+    };
+    const auto center = (box.min_m + box.max_m) * 0.5;
+    const auto half = box.max_m - center;
+    const auto vertex = [&](std::size_t i) {
+        if (!box.rim.empty()) return box.rim[i];
+        return center + rotate_obstacle_offset(box,
+            {i == 1 || i == 2 ? half.x : -half.x, i >= 2 ? half.y : -half.y, -half.z});
+    };
+    const Vec3 up{0, 0, 2 * half.z};
+    const auto count = box.rim.empty() ? 4U : box.rim.size();
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto p = vertex(i), q = vertex((i + 1) % count);
+        edge(p, q);
+        edge(p + up, q + up);
+        edge(p, p + up);
+    }
+    return best;
+}
+
 void diffuse_connections(const Config &config, const std::vector<ObstacleBox> &boxes,
                          unsigned angle_grad, const Hit &hit, Vec3 incoming,
                          const std::vector<PathVertex> &prefix, unsigned ray_id, double azimuth_deg,
@@ -563,11 +693,7 @@ void diffuse_connections(const Config &config, const std::vector<ObstacleBox> &b
     const unsigned outward_hits = static_cast<unsigned>(prefix.size() - 1);
     const auto normal = hit.mask ? face_normal(static_cast<unsigned>(hit.primary)) : hit.curved_normal;
     const double mu_in = std::abs(dot(incoming, normal));
-    const double share =
-        config.settings.surface_model == SurfaceModel::Legacy && hit.obstacle_roughness_m < 0
-            ? config.settings.backscatter_fraction
-            : (1 - coherent_share(config.settings, mu_in, hit)) * config.settings.backscatter_fraction;
-    const double diffuse = contact_reflection(config, hit, hit.primary) * share * mu_in;
+    const double diffuse = diffuse_fraction(config.settings, config.pool, hit, mu_in);
     if (diffuse == 0 || survival == 0) {
         return;
     }
@@ -577,7 +703,14 @@ void diffuse_connections(const Config &config, const std::vector<ObstacleBox> &b
         if (reflected && !image_connection(hit.position_m, face, config, contact)) {
             return;
         }
-        const Vec3 first_target = reflected ? contact : receiver;
+        EdgeReturn edge;
+        if (!reflected && config.settings.edge_diffraction && outward_hits < config.settings.max_outward_hits &&
+            obstacle_blocks_segment(boxes, hit.position_m, receiver)) {
+            edge = edge_return(config, boxes, hit.position_m, normal * (hit.obstacle_id ? 1 : -1), angle_grad);
+            if (!edge.id) return;
+            contact = edge.point;
+        }
+        const Vec3 first_target = reflected || edge.id ? contact : receiver;
         const auto first_delta = first_target - hit.position_m;
         const double first_length = length(first_delta);
         if (first_length <= 1e-10) {
@@ -585,18 +718,19 @@ void diffuse_connections(const Config &config, const std::vector<ObstacleBox> &b
         }
         const Vec3 departure = first_delta * (1 / first_length);
         const double mu_out = (hit.obstacle_id ? 1 : -1) * dot(departure, normal);
-        const auto arrival_source = reflected ? contact : hit.position_m;
+        const auto arrival_source = reflected || edge.id ? contact : hit.position_m;
         const double gain = receiver_gain(arrival_source - receiver, config, angle_grad);
         if (mu_out <= 0 || gain == 0 ||
             obstacle_blocks_segment(boxes, hit.position_m, first_target) ||
             (reflected && obstacle_blocks_segment(boxes, contact, receiver))) {
             return;
         }
-        const double return_m = first_length + (reflected ? length(receiver - contact) : 0);
+        const double return_m = edge.id ? edge.distance :
+            first_length + (reflected ? length(receiver - contact) : 0);
         if (outbound_m + return_m > 2 * config.settings.max_range_m) {
             return;
         }
-        double return_survival = 1;
+        double return_survival = edge.id ? edge.transmission : 1;
         if (reflected) {
             const double incidence = std::abs(dot(departure, face_normal(face)));
             return_survival = reflection_coefficient(static_cast<Surface>(face), config.pool) *
@@ -611,13 +745,14 @@ void diffuse_connections(const Config &config, const std::vector<ObstacleBox> &b
             std::pow(reference_range_m / std::max(reference_range_m, outbound_m), 2) *
             std::exp(-config.settings.absorption_per_m * (outbound_m + return_m));
         auto path = prefix;
+        if (edge.id) path.push_back({contact, 0, false, edge.id, edge.transmission});
         if (reflected) {
             path.push_back({contact, static_cast<std::uint8_t>(1U << face)});
         }
         path.push_back({receiver, 0});
         receive_path(config, ping, std::move(path), ray_id, azimuth_deg, elevation_deg,
-                     outward_hits, outward_hits + (reflected ? 1U : 0U), outbound_m, return_m,
-                     energy, ReturnKind::DiffuseReceiver);
+                     outward_hits, outward_hits + (reflected || edge.id ? 1U : 0U), outbound_m, return_m,
+                     energy, edge.id ? ReturnKind::Diffracted : ReturnKind::DiffuseReceiver);
     };
     connect(false, 0);
     if (config.settings.return_reflections && outward_hits < config.settings.max_outward_hits) {
@@ -793,6 +928,29 @@ void apply_receiver_effects(const Config &config, Ping &ping) {
     }
 }
 
+// An illustrative fixed-gain detector. Code 0 means below threshold.
+// Quantize the mixture once, then preserve channel fractions for diagnostics.
+void digitize(const Settings &settings, std::vector<RangeBin> &profile) {
+    if (!settings.receiver_span_db) return;
+    const double db_per_code = settings.receiver_span_db / 254.0;
+    std::array<double, 256> levels{};
+    for (unsigned i = 1; i <= 255; ++i) {
+        levels[i] = settings.receiver_floor * std::pow(10.0, (i - 1) * db_per_code / 10);
+    }
+    for (auto &bin : profile) {
+        const double input = bin.combined_intensity();
+        if (input <= 0) continue;
+        const double db = 10 * std::log10(input / settings.receiver_floor);
+        const auto code = db < 0 ? 0U : 1U + static_cast<unsigned>(std::round(
+            std::min(254.0, db / db_per_code)));
+        const double scale = levels[code] / input;
+        bin.direct_intensity *= scale;
+        bin.multipath_intensity *= scale;
+        bin.volume_intensity *= scale;
+        bin.receiver_noise *= scale;
+    }
+}
+
 void shape_receiver_profile(const Settings &settings, std::vector<RangeBin> &profile) {
     if (!settings.receiver_pulse_shaping) {
         return;
@@ -843,6 +1001,17 @@ SurfaceResponse contact_surface_response(const Settings &settings, const RayCont
     material.surface_model = SurfaceModel::Roughness;
     material.surface_roughness_m = hit.obstacle_roughness_m;
     return surface_response(material, incidence_cosine);
+}
+
+double diffuse_fraction(const Settings &settings, const Pool &pool, const RayContact &hit,
+                        double incidence_cosine) {
+    const double mu = std::clamp(incidence_cosine, 0.0, 1.0);
+    const double share = settings.surface_model == SurfaceModel::Legacy && hit.obstacle_roughness_m < 0
+                             ? settings.backscatter_fraction
+                             : (1 - coherent_share(settings, mu, hit)) * settings.backscatter_fraction;
+    const double reflection = hit.obstacle_id ? hit.obstacle_reflection
+                                              : reflection_coefficient(hit.primary, pool);
+    return reflection * share * mu;
 }
 
 std::vector<Vec3> volume_points(const Config &config) {
@@ -914,6 +1083,8 @@ const char *return_kind_name(ReturnKind kind) {
         return "specular_receiver";
     case ReturnKind::DiffuseReceiver:
         return "diffuse_receiver";
+    case ReturnKind::Diffracted:
+        return "edge_diffraction";
     case ReturnKind::Volume:
         return "volume";
     }
@@ -922,7 +1093,7 @@ const char *return_kind_name(ReturnKind kind) {
 
 std::vector<ObstacleBox> obstacle_boxes(const Config &config) {
     // The original six layouts are fixed for reproducible benchmark controls.
-    constexpr std::array<ObstacleBox, max_obstacles> layout{{
+    static const std::array<ObstacleBox, max_obstacles> layout{{
         {{.30, .44, .12}, {.37, .56, .82}}, {{.57, .62, .20}, {.65, .72, .72}},
         {{.66, .29, .10}, {.73, .39, .93}}, {{.40, .63, .16}, {.46, .73, .67}},
         {{.49, .24, .23}, {.56, .34, .88}}, {{.37, .26, .15}, {.44, .36, .75}},
@@ -974,7 +1145,7 @@ std::vector<ObstacleBox> obstacle_boxes(const Config &config) {
                                     ObstacleShape::Plate, ObstacleShape::Box};
         const auto shape = shapes[index % shapes.size()];
         const auto center = (lo + hi) * 0.5;
-        const bool material_mix = config.varied_obstacles == 2;
+        const bool material_mix = config.varied_obstacles >= 2;
         const double x = std::min((material_mix ? 0.07 : 0.12) + (material_mix ? 0.81 : 0.38) * sample(),
                                   config.pool.length_m * 0.035);
         const double y = std::min((material_mix ? 0.05 : 0.12) + (material_mix ? 0.57 : 0.38) * sample(),
@@ -1016,6 +1187,23 @@ std::vector<ObstacleBox> obstacle_boxes(const Config &config) {
         const auto material = static_cast<std::size_t>(sample() * reflection.size());
         boxes.push_back({center - half, center + half, reflection[material], shape,
                          std::cos(turn), std::sin(turn), roughness[material]});
+        if (config.varied_obstacles == 3 && index % 7 < 4) {
+            // Separate stream keeps the same centres, material draws and size
+            // envelope as the materials layout. Ordered ellipse samples are convex.
+            auto &solid = boxes.back();
+            solid.shape = ObstacleShape::Prism;
+            std::minstd_rand rng_shape(config.obstacle_seed + 31337U * (index + 1));
+            const auto unit_shape = [&] { return static_cast<double>(rng_shape()) / rng_shape.max(); };
+            const double yaw = 2 * pi * unit_shape();
+            solid.yaw_cos = std::cos(yaw);
+            solid.yaw_sin = std::sin(yaw);
+            const unsigned sides = 4 + index % 5;
+            for (unsigned i = 0; i < sides; ++i) {
+                const double a = 2 * pi * (i + 0.65 * unit_shape()) / sides;
+                solid.rim.push_back(center + rotate_obstacle_offset(solid,
+                    {half.x * std::cos(a), half.y * std::sin(a), -half.z}));
+            }
+        }
     }
     return boxes;
 }
@@ -1043,6 +1231,19 @@ std::vector<ObstacleBox> scene_boxes(const Config &config) {
 }
 
 double obstacle_footprint_gap_m(const ObstacleBox &obstacle, double x, double y) {
+    if (obstacle.shape == ObstacleShape::Prism) {
+        const auto &rim = obstacle.rim;
+        double nearest = std::numeric_limits<double>::infinity();
+        bool inside = true;
+        for (std::size_t i = 0; i < rim.size(); ++i) {
+            const auto edge = rim[(i + 1) % rim.size()] - rim[i];
+            const auto offset = Vec3{x, y, obstacle.min_m.z} - rim[i];
+            inside &= dot(offset, rim_normal(rim, i)) <= 0;
+            const double t = std::clamp(dot(offset, edge) / dot(edge, edge), 0.0, 1.0);
+            nearest = std::min(nearest, length(offset - edge * t));
+        }
+        return inside ? 0 : nearest;
+    }
     const auto center = (obstacle.min_m + obstacle.max_m) * 0.5;
     if (obstacle.shape == ObstacleShape::Sphere || obstacle.shape == ObstacleShape::Cylinder) {
         return std::max(0.0, std::hypot(x - center.x, y - center.y) - (obstacle.max_m.x - center.x));
@@ -1095,6 +1296,9 @@ void validate(const Config &config) {
     require_range(config.settings.water_backscatter_per_m, 0, 1, "water_backscatter_per_m");
     require_range(config.settings.speckle_strength, 0, 1, "speckle_strength");
     require_range(config.settings.receiver_noise_mean, 0, 1, "receiver_noise_mean");
+    require_range(config.settings.receiver_floor, 1e-24, 1, "receiver_floor");
+    require_count(config.settings.receiver_span_db, 0, 120, "receiver_span_db");
+    require_count(config.settings.edge_diffraction, 0, 1, "edge_diffraction");
     require_count(config.settings.receiver_pulse_shaping, 0, 1, "receiver_pulse_shaping");
     require_range(config.settings.water_current_x_m_s, -1, 1, "water_current_x_m_s");
     require_range(config.settings.water_current_y_m_s, -1, 1, "water_current_y_m_s");
@@ -1105,7 +1309,7 @@ void validate(const Config &config) {
     }
     require_range(config.settings.receiver_radius_m, 0.0001, 0.5, "receiver_radius_m");
     require_count(config.obstacle_count, 0, max_obstacles, "obstacle_count");
-    require_count(config.varied_obstacles, 0, 2, "varied_obstacles");
+    require_count(config.varied_obstacles, 0, 3, "varied_obstacles");
     require_count(config.moving_obstacle_count, 0, config.obstacle_count, "moving_obstacle_count");
     require_range(config.obstacle_time_s, 0, 86400, "obstacle_time_s");
     require_count(config.pool_fixture, 0, 2, "pool_fixture");
@@ -1148,8 +1352,9 @@ bool Echo::is_multipath() const {
     return kind == EchoKind::Surface && interaction_count > 1;
 }
 
-Ping simulate_ping(const Config &config, unsigned angle_grad) {
+Ping simulate_ping(const Config &config, unsigned angle_grad, double signal_ratio) {
     validate(config);
+    require_range(signal_ratio, 0, 1, "signal_ratio");
     require_count(angle_grad, 0, 399, "angle_grad");
     const auto boxes = scene_boxes(config);
     Ping ping;
@@ -1281,8 +1486,17 @@ Ping simulate_ping(const Config &config, unsigned angle_grad) {
             std::exp(-2 * config.settings.absorption_per_m * range);
     }
     scatter_volume(config, boxes, angle_grad, ping);
+    if (signal_ratio != 1) {
+        for (auto &bin : ping.profile) {
+            bin.direct_intensity *= signal_ratio;
+            bin.multipath_intensity *= signal_ratio;
+            bin.volume_intensity *= signal_ratio;
+        }
+        for (auto &echo : ping.echoes) echo.relative_intensity *= signal_ratio;
+    }
     apply_receiver_effects(config, ping);
     shape_receiver_profile(settings, ping.profile);
+    digitize(settings, ping.profile);
     for (auto &echo : ping.echoes) {
         if (echo.return_kind == ReturnKind::Reciprocal) {
             echo.return_start_vertex = echo.outward_hits;

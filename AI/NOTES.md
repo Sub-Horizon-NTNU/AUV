@@ -12,6 +12,8 @@ Tool paths, generated VS Code settings, build caches and exported data are local
 
 ## Current project state
 
+- [Control guide](../sonar%20simulering/docs/controls.md) is embedded in Help by CMake. Keep its level-two titles aligned with the context links in view.cpp. [Receiver sensitivity](../sonar%20simulering/docs/benchmarks/README.md#receiver-sensitivity-2026-12-13) separates digitization from the full preset. Use the known pool dimensions when interpreting position errors.
+
 - The [pool estimation benchmark](../sonar%20simulering/docs/benchmarks/README.md) compares all three filter presets on 23 simulated scenes. Balanced gave the most estimates within 10 cm (19 of 23), but failed by over 15 m in combined stress. The report links the CSV and reproduction command.
 
 - `sonar_core` traces a Ping360-style fan in a rectangular pool. The CLI exports paths, echoes and range profiles. The optional raylib viewer shows those results and fits candidate wall sections from the simulated scan.

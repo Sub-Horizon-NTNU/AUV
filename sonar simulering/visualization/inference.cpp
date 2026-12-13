@@ -206,8 +206,10 @@ std::vector<Point> peak_points(const ScanProfiles &profiles, const InferenceOpti
         }
         const double noise_floor = residuals.empty() ? 0 : median(std::move(residuals)) * 12;
         const double floor = std::max(peak * options.relative_peak_floor, noise_floor);
-        unsigned peaks = 0;
-        for (std::size_t index = 0; index < profile.size() && peaks < maximum_peaks_per_angle;) {
+        // Thresholded profiles can have a zero median and many isolated noise
+        // peaks. Apply the cap by strength, then restore increasing range order.
+        std::vector<std::pair<std::size_t, double>> peaks;
+        for (std::size_t index = 0; index < profile.size();) {
             if (profile[index].center_range_m < options.minimum_range_m || signal[index] <= floor) {
                 ++index;
                 continue;
@@ -223,13 +225,22 @@ std::vector<Point> peak_points(const ScanProfiles &profiles, const InferenceOpti
                 std::max({4 * bin_width, 2 * options.pulse_width_m + 2 * bin_width, range * 0.1})) {
                 continue;
             }
+            peaks.emplace_back(first, *std::max_element(signal.begin() + first, signal.begin() + index));
+        }
+        if (peaks.size() > maximum_peaks_per_angle) {
+            std::stable_sort(peaks.begin(), peaks.end(),
+                             [](const auto &a, const auto &b) { return a.second > b.second; });
+            peaks.resize(maximum_peaks_per_angle);
+            std::sort(peaks.begin(), peaks.end());
+        }
+        for (const auto &candidate : peaks) {
+            const auto first = candidate.first;
             const double r =
                 std::max(options.minimum_range_m, profile[first].center_range_m - bin_width / 2);
             const auto pose = heading_pose(options, angle);
             const double bearing = (angle * 0.9 + pose.yaw_deg) * radians;
             points.push_back({angle, pose.origin[0] + r * std::cos(bearing),
                               pose.origin[1] + r * std::sin(bearing), first});
-            ++peaks;
         }
     }
     // A floor/surface return can repeat at a fixed range as the head turns. A

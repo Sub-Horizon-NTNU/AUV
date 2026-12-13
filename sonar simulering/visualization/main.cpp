@@ -71,6 +71,7 @@ int main(int argc, char **argv) {
         bool history_qa = false;
         bool playback_qa = false;
         bool display_qa = false;
+        bool denoise = false;
         bool estimated_qa = false;
         bool coordinates_qa = false;
         bool route_qa = false;
@@ -147,6 +148,8 @@ int main(int argc, char **argv) {
                 history_qa = true;
             } else if (argument == "--playback") {
                 playback_qa = true;
+            } else if (argument == "--denoise") {
+                denoise = true;
             } else if (argument == "--display") {
                 display_qa = true;
             } else if (argument == "--align-sonar") {
@@ -242,6 +245,7 @@ int main(int argc, char **argv) {
         model.test_open = test_panel;
         model.test_percentiles = test_percentiles;
         model.display_open = display_qa;
+        if (denoise) model.noise_filter = viewer::NoiseFilter::Strong;
         if (estimated_qa) {
             model.set_estimated_pool(true);
         }
@@ -320,7 +324,7 @@ int main(int argc, char **argv) {
         double render_cpu_ms = 0;
         double submit_cpu_ms = 0;
         while (!WindowShouldClose()) {
-            if (IsKeyPressed(KEY_ESCAPE)) {
+            if (IsKeyPressed(KEY_ESCAPE) && !camera_input.dragging) {
                 if (model.position_dragging) {
                     model.position_dragging = false;
                     model.move_sonar_mode = false;
@@ -354,8 +358,8 @@ int main(int argc, char **argv) {
                 graphics.world = LoadRenderTexture(target_width, target_height);
                 SetTextureFilter(graphics.world.texture, TEXTURE_FILTER_BILINEAR);
             }
+            viewer::update_camera_input(model, layout, camera_input, GetMousePosition());
             const Vector2 mouse = GetMousePosition();
-            viewer::update_camera_input(model, layout, camera_input, mouse);
             model.tick(static_cast<double>(GetFrameTime()) * model.simulation_speed);
             const bool comparing = model.compare_motion && model.sweep.has_value();
             const auto render_begin = std::chrono::steady_clock::now();

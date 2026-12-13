@@ -62,6 +62,7 @@ bool receiver_changed_at_same_pose(const sonar::Config &old, const sonar::Config
            old.obstacle_seed == next.obstacle_seed && old.obstacle_time_s == next.obstacle_time_s &&
            old.varied_obstacles == next.varied_obstacles &&
            old.pool_fixture == next.pool_fixture && old.fixture_reflection == next.fixture_reflection &&
+           !a.receiver_span_db && !b.receiver_span_db && a.edge_diffraction == b.edge_diffraction &&
            a.beam_taper == b.beam_taper &&
            a.max_range_m == b.max_range_m && a.range_samples == b.range_samples &&
            a.sound_speed_m_s == b.sound_speed_m_s && a.transmit_duration_us == b.transmit_duration_us &&
@@ -209,15 +210,7 @@ void capture_sector(ScanProfiles &profiles, const sonar::Config &config,
                     const std::vector<unsigned> &headings, unsigned workers, double energy_ratio) {
     trace_headings(headings.size(), workers, [&](std::size_t index) {
         const auto heading = headings[index];
-        auto profile = sonar::simulate_ping(config, heading).profile;
-        // At equal transmit power signal energy scales with pulse duration.
-        // Receiver noise is independent of the pulse duration.
-        for (auto &bin : profile) {
-            bin.direct_intensity *= energy_ratio;
-            bin.multipath_intensity *= energy_ratio;
-            bin.volume_intensity *= energy_ratio;
-        }
-        profiles[heading] = std::move(profile);
+        profiles[heading] = sonar::simulate_ping(config, heading, energy_ratio).profile;
     });
 }
 
@@ -504,7 +497,45 @@ void Model::refresh_accuracy(bool count_sample) {
         PointXY pool_xy;
     };
     const auto boxes = sonar::obstacle_boxes(config);
-    object_accuracy = {};
+    const auto score = [&](const std::vector<ScoredTrack> &tracks) {
+        ObjectAccuracy result;
+        // Ground truth is used only here for scoring. Associate a return within 1 m
+        // of a box footprint, then report its planar distance to the box centre.
+        std::vector<MatchCandidate> possible;
+        for (std::size_t ti = 0; ti < tracks.size(); ++ti) {
+            const auto &p = tracks[ti].pool_xy;
+            for (std::size_t bi = 0; bi < boxes.size(); ++bi) {
+                const auto &box = boxes[bi];
+                const double gap = sonar::obstacle_footprint_gap_m(box, p[0], p[1]);
+                if (gap <= 1) {
+                    const PointXY center{(box.min_m.x + box.max_m.x) / 2,
+                                         (box.min_m.y + box.max_m.y) / 2};
+                    possible.push_back({ti, bi, gap, point_distance(p, center)});
+                }
+            }
+        }
+        std::stable_sort(possible.begin(), possible.end(), [](const auto &a, const auto &b) {
+            if (a.surface_gap_m != b.surface_gap_m) {
+                return a.surface_gap_m < b.surface_gap_m;
+            }
+            return a.center_error_m < b.center_error_m;
+        });
+        std::vector<bool> matched_track(tracks.size()), matched_box(boxes.size());
+        for (const auto &match : possible) {
+            if (matched_track[match.track] || matched_box[match.box]) {
+                continue;
+            }
+            matched_track[match.track] = matched_box[match.box] = true;
+            const auto &box = boxes[match.box];
+            const auto ground_truth = pool_to_sonar((box.min_m + box.max_m) * 0.5);
+            result.matches.push_back({static_cast<unsigned>(match.box + 1),
+                                               tracks[match.track].local,
+                                               {ground_truth.x, ground_truth.y},
+                                               match.center_error_m});
+        }
+        result.unmatched = static_cast<unsigned>(tracks.size() - result.matches.size());
+        return result;
+    };
     std::vector<ScoredTrack> tracks;
     for (const auto &track : object_tracks) {
         if (const auto local = track_on_image(track)) {
@@ -512,42 +543,17 @@ void Model::refresh_accuracy(bool count_sample) {
                                       track.center_xy_m[1] + pool.width_m / 2}});
         }
     }
+    object_accuracy = score(tracks);
 
-    // Ground truth is used only here for scoring. Associate a return within 1 m
-    // of a box footprint, then report its planar distance to the box centre.
-    std::vector<MatchCandidate> possible;
-    for (std::size_t ti = 0; ti < tracks.size(); ++ti) {
-        const auto &p = tracks[ti].pool_xy;
-        for (std::size_t bi = 0; bi < boxes.size(); ++bi) {
-            const auto &box = boxes[bi];
-            const double gap = sonar::obstacle_footprint_gap_m(box, p[0], p[1]);
-            if (gap <= 1) {
-                const PointXY center{(box.min_m.x + box.max_m.x) / 2,
-                                     (box.min_m.y + box.max_m.y) / 2};
-                possible.push_back({ti, bi, gap, point_distance(p, center)});
-            }
-        }
+    // Score one acquisition independently. Transform only for evaluation,
+    // never to confirm observations or correct the inferred position.
+    std::vector<ScoredTrack> candidates;
+    for (const auto &object : estimate.objects) {
+        const auto &p = object.center_xy_m;
+        const auto world = config.pose.position_m + sonar_to_pool_direction({p[0], p[1], 0});
+        candidates.push_back({p, {world.x, world.y}});
     }
-    std::stable_sort(possible.begin(), possible.end(), [](const auto &a, const auto &b) {
-        if (a.surface_gap_m != b.surface_gap_m) {
-            return a.surface_gap_m < b.surface_gap_m;
-        }
-        return a.center_error_m < b.center_error_m;
-    });
-    std::vector<bool> matched_track(tracks.size()), matched_box(boxes.size());
-    for (const auto &match : possible) {
-        if (matched_track[match.track] || matched_box[match.box]) {
-            continue;
-        }
-        matched_track[match.track] = matched_box[match.box] = true;
-        const auto &box = boxes[match.box];
-        const auto ground_truth = pool_to_sonar((box.min_m + box.max_m) * 0.5);
-        object_accuracy.matches.push_back({static_cast<unsigned>(match.box + 1),
-                                           tracks[match.track].local,
-                                           {ground_truth.x, ground_truth.y},
-                                           match.center_error_m});
-    }
-    object_accuracy.unmatched = static_cast<unsigned>(tracks.size() - object_accuracy.matches.size());
+    candidate_accuracy = score(candidates);
     if (count_sample) {
         scene_object_errors.add(object_accuracy);
     }
@@ -752,7 +758,7 @@ void Model::start_live_test(const std::filesystem::path &directory) {
                        "navigation_y_m,route_error_m,navigation_fresh_fix,route_approach,"
                        "short_rescan,sector_headings,sector_pulse_us,broad_pulse_us,"
                        "sweep_coverage_percent,captured_headings,sweep_window_s,obstacle_layout,"
-                       "pool_fixture,beam_taper,surface_roughness_m\n";
+                       "pool_fixture,beam_taper,surface_roughness_m,receiver_floor,receiver_span_db,edge_diffraction\n";
         record_test_sample();
     } catch (const std::exception &failure) {
         live_test.error = failure.what();
@@ -914,7 +920,8 @@ void Model::record_test_sample() {
                 << (sweep ? sweep->headings : 400 / scan_heading_step) << ','
                 << (sweep ? sweep->window_seconds : 0) << ',' << config.varied_obstacles << ','
                 << config.pool_fixture << ',' << receiver.beam_taper << ','
-                << receiver.surface_roughness_m << '\n';
+                << receiver.surface_roughness_m << ',' << receiver.receiver_floor << ','
+                << receiver.receiver_span_db << ',' << receiver.edge_diffraction << '\n';
     test_output.flush();
     if (!test_output) {
         live_test.error = "Local test write failed; recording stopped.";
@@ -1398,6 +1405,7 @@ void Model::toggle_object_stack() {
         estimate.objects = infer_sector_objects(scan, estimate, options, object_stack ? &*object_stack : nullptr);
         sector = short_rescan ? scan_object_sectors(config, filter_strength, object_evidence, estimate,
                                                     scan_worker_count()) : SectorRescan{};
+        refresh_accuracy(false);
     }
     ++estimate_revision;
     status = object_stack ? "Median of 3 stationary scans (simulated t, t+1 s, t+2 s)."
@@ -2036,6 +2044,22 @@ double Model::channel_energy(const sonar::RangeBin &bin) const {
         return bin.combined_intensity();
     }
     return 0;
+}
+
+double display_noise_cutoff(const std::vector<sonar::RangeBin> &profile, NoiseFilter filter) {
+    if (filter == NoiseFilter::Off) return 0;
+    // Clipped samples are zero. Estimate background from the lower quartile of
+    // surviving measurements, skipping pings too sparse to resolve a floor.
+    std::vector<double> values;
+    values.reserve(profile.size());
+    for (const auto &bin : profile) {
+        const double energy = bin.combined_intensity();
+        if (bin.center_range_m >= sonar::minimum_range_m && energy > 0) values.push_back(energy);
+    }
+    if (values.size() < 16 || values.size() * 20 < profile.size()) return 0;
+    auto quartile = values.begin() + values.size() / 4;
+    std::nth_element(values.begin(), quartile, values.end());
+    return *quartile * (filter == NoiseFilter::Light ? 1.5 : 3.0);
 }
 
 double Model::display_level(double energy) const {

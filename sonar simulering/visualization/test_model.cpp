@@ -242,6 +242,13 @@ void object_accuracy_and_parallel_scan() {
     check(model.apply(config, 0), "one-box accuracy fixture applies");
     const auto boxes = sonar::obstacle_boxes(config);
     const auto center = (boxes[0].min_m + boxes[0].max_m) * 0.5;
+    const auto local = model.pool_to_sonar(center);
+    model.estimate.objects = {{{local.x, local.y}}};
+    model.object_tracks.clear();
+    model.set_object_threshold(0.8);
+    check(model.candidate_accuracy.matches.size() == 1 && model.object_accuracy.matches.empty() &&
+              model.candidate_accuracy.matches.front().error_m < 1e-8,
+          "stationary scan candidates score without promoting a track");
     viewer::ObjectTrack track;
     track.center_xy_m = {center.x - config.pool.length_m / 2 + 0.3,
                          center.y - config.pool.width_m / 2 + 0.4};
@@ -371,6 +378,20 @@ void receiver_seed_preserves_supported_walls() {
 
 int main() {
     try {
+        {
+            using viewer::NoiseFilter;
+            std::vector<sonar::RangeBin> row(200);
+            for (auto &bin : row) bin.center_range_m = 1;
+            row[99].direct_intensity = 100;
+            check(viewer::display_noise_cutoff(row, NoiseFilter::Strong) == 0,
+                  "a lone wall echo is not a background estimate");
+            for (auto &bin : row) bin.volume_intensity = 2;
+            check(viewer::display_noise_cutoff(row, NoiseFilter::Off) == 0 &&
+                  viewer::display_noise_cutoff(row, NoiseFilter::Light) == 3 &&
+                  viewer::display_noise_cutoff(row, NoiseFilter::Strong) == 6 &&
+                  row[99].combined_intensity() == 102,
+                  "display filtering uses combined samples and leaves the scan intact");
+        }
         viewer::ErrorSamples errors;
         check(!errors.percentile(90), "percentiles require samples");
         for (const double value : {1.5, 0.5, 2.5, 1.0, 0.25, 1.25, 0.75, 2.0, 0.1, 3.0}) {

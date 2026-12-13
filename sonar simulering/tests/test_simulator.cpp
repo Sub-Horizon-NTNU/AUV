@@ -241,6 +241,55 @@ void invalid_config_and_parser() {
     }
 }
 
+void receiver_limits_and_edges() {
+    auto config = single_ray();
+    auto &s = config.settings;
+    s.receiver_floor = 1e-12;
+    s.receiver_span_db = 20;
+    const auto clipped = sonar::simulate_ping(config, 0);
+    bool saturated = false;
+    for (const auto &bin : clipped.profile) {
+        const double value = bin.combined_intensity();
+        check(value <= 1.000001e-10, "receiver limits maximum energy");
+        saturated |= value > 0.999999e-10;
+    }
+    check(saturated, "strong returns reach top code");
+    check(profile_energy(sonar::simulate_ping(config, 0, 1e-14), false) == 0,
+          "weak pulse falls below floor before digitization");
+    s.receiver_span_db = 0;
+    config.pool = {50, 25, 3};
+    config.pose.position_m = {25, 12.5, 1.5};
+    config.obstacle_count = 20;
+    config.varied_obstacles = 3;
+    config.obstacle_seed = 45;
+    const auto boxes = sonar::scene_boxes(config);
+    check(std::any_of(boxes.begin(), boxes.end(), [](const auto &box) {
+        return box.shape == sonar::ObstacleShape::Prism && box.rim.size() >= 4;
+    }), "irregular scene includes convex footprints");
+    s.max_range_m = 50;
+    s.horizontal_rays = 3;
+    s.vertical_rays = 11;
+    s.range_samples = 1200;
+    s.return_model = sonar::ReturnModel::ReceiverPaths;
+    s.surface_model = sonar::SurfaceModel::Roughness;
+    s.surface_roughness_m = 0.00015;
+    s.edge_diffraction = 1;
+    bool found = false;
+    for (unsigned angle = 0; angle < 400 && !found; ++angle) {
+        for (const auto &echo : sonar::simulate_ping(config, angle).echoes) {
+            if (echo.return_kind != sonar::ReturnKind::Diffracted) continue;
+            found = true;
+            check(echo.is_multipath() && echo.relative_intensity > 0, "edge echo is multipath");
+            double length = 0;
+            for (std::size_t i = 1; i < echo.path.size(); ++i) {
+                length += sonar::length(echo.path[i].position_m - echo.path[i - 1].position_m);
+            }
+            near(length, echo.total_path_m, "edge detour is timed along its actual path");
+        }
+    }
+    check(found, "blocked return can reach receiver via an edge");
+}
+
 void receiver_effects() {
     auto config = single_ray();
     const auto clean = sonar::simulate_ping(config, 0);
@@ -773,6 +822,8 @@ void mixed_solids() {
     near(angled.distance_m, 4 - 0.05 / diagonal, "rotated plate uses its actual face");
     const auto reflected = sonar::reflect({1, 0, 0}, angled.curved_normal);
     near(reflected.y, -1, "rotated plate steers the reflected ray off the incident axis");
+    check(sonar::obstacle_blocks_segment({plate}, {4.5, 2.8, 1.5}, {4.5, 3.2, 1.5}),
+          "rotated plate can block a short segment outside the unrotated bounds");
     auto smooth = angled;
     smooth.obstacle_roughness_m = 0;
     const auto rough = sonar::contact_surface_response(config.settings, angled, 0.8);
@@ -842,6 +893,7 @@ int main() {
         {"coefficient boundaries", coefficient_boundaries},
         {"invalid config and parser", invalid_config_and_parser},
         {"receiver effects", receiver_effects},
+        {"receiver limits and edges", receiver_limits_and_edges},
         {"roughness surface model", roughness_surface_model},
         {"volume scattering", volume_scattering},
         {"uniform water backscatter", uniform_water_backscatter},

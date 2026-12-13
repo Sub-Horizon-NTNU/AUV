@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstddef>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -21,12 +22,28 @@ struct WavefrontPoint {
     double relative_energy{};
 };
 
+struct DiffuseSample {
+    sonar::Vec3 position_m;
+    double relative_energy{}; // One equal-solid-angle cell, before display gain.
+};
+
+inline constexpr unsigned diffuse_directions = 64;
+
+struct ContactSplit {
+    unsigned contact{};
+    double specular{};
+    double diffuse{};
+};
+
 struct WavefrontFrame {
     std::vector<WavefrontPoint> points;
     // Point-index pairs. Empty-pool chords split at every unfolded wall crossing,
-    // so reflected patches meet at the wall. In box scenes, chords link only
-    // matching reflection histories with no box between their endpoints.
+    // so reflected patches meet at the wall. Pool-only folds also work with
+    // objects present. Object reflections require matching surfaces and a
+    // resolved gap. Links crossing solids are discarded.
     std::vector<std::pair<std::size_t, std::size_t>> links;
+    std::vector<DiffuseSample> diffuse;
+    std::optional<ContactSplit> centre_split;
 };
 
 struct WavefrontRay {
@@ -48,8 +65,8 @@ struct WavefrontRay {
  * before/after contacts retained by the echo model, up to a diagnostic contact guard.
  * Geometry ignores the echo hit budget. A relative transport-energy proxy combines
  * one-way absorption, inverse-square spreading and coherent material survival at each
- * crossed face. Zero energy does not erase geometry. Diffuse branches, particle-
- * scattered fronts, interference and echo retraces are absent.
+ * crossed face. Zero energy does not erase geometry. Optional one-hop diffuse
+ * samples are separate from specular mesh topology and receiver predictions.
  */
 struct GeometricWavefront {
     unsigned horizontal_rays{};
@@ -75,7 +92,8 @@ struct GeometricWavefront {
     /// std::invalid_argument. A fixed seam-work guard throws std::runtime_error if exceeded.
     WavefrontFrame sample_at_time(double time_s, double horizon_s = 0) const;
     /// Same result as sample_at_time, retaining output vector capacities between calls.
-    void sample_into(double time_s, WavefrontFrame &frame, double horizon_s = 0) const;
+    void sample_into(double time_s, WavefrontFrame &frame, double horizon_s = 0,
+                     bool include_diffuse = false) const;
 };
 
 /// Uses an independent 32 x 192 fan by default, with at most 262144 rays.

@@ -21,6 +21,7 @@ struct SonarTexture {
     bool estimated_pool{};
     bool stacked{};
     bool inverted{};
+    NoiseFilter noise_filter{NoiseFilter::Off};
     double gain_db{};
     double dynamic_range_db{};
     // One byte per range sample, with a row per heading.
@@ -29,7 +30,7 @@ struct SonarTexture {
 struct CameraInput {
     bool dragging{};
     int button{};
-    Vector2 previous{};
+    Vector2 anchor{};
 };
 void update_camera_input(Model &model, const Layout &layout, CameraInput &input, Vector2 mouse);
 void update_sonar_texture(const Model &model, SonarTexture &image,

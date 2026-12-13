@@ -125,8 +125,9 @@ or when existing coverage misses a concrete regression risk.
 - Playback/inference revision 0404a97 checked 2026-11-25: optimized build-vscode 6/6 CTest.
   Immutable emissions retain launch geometry/age (max 32); Loop/display duration,
   physical view window and TX pulse width have distinct meanings. Fade is a proxy.
-- `visualization/inference.*` consumes only combined profiles/acquisition widths;
-  rectangular level-scan prior, no pool/pose/Echo truth. Keep raw and estimated gain
+- `visualization/inference.*` uses combined profiles and acquisition widths.
+  The viewer supplies known pool dimensions and timed sweep pose offsets.
+  Keep echo labels out of inference. Keep raw and estimated gain
   identical. Partial/fallback results and coherent-ghost ambiguity are expected limits.
 
 - Current estimate/coords/route revision 150c7a2: optimized build-playback-opt 7/7

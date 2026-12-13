@@ -20,6 +20,8 @@ namespace viewer {
 
 enum class Projection { Perspective, Top, Side };
 enum class Channel { Combined, Direct, Multipath, Volume };
+enum class NoiseFilter { Off, Light, Strong };
+double display_noise_cutoff(const std::vector<sonar::RangeBin> &profile, NoiseFilter filter);
 enum class RoutePattern { Ellipse, FigureEight, WallPass, Zigzag, ObjectOrbit };
 enum class SettingsTab { Pool, Scattering, Current, Receiver, ObjectFilter, Saved };
 enum class TransportTab { Play, Settings, Coords };
@@ -162,6 +164,8 @@ struct Model {
     bool test_percentiles{};
     LiveTest live_test;
     ObjectAccuracy object_accuracy;
+    ObjectAccuracy candidate_accuracy;
+    bool show_track_scores{};
     ObjectErrorTotals scene_object_errors;
     std::optional<double> scan_position_error_m;
     double scene_position_error_sum_m{};
@@ -211,10 +215,12 @@ struct Model {
     bool estimated_pool{};
     bool compare_motion{};
     Channel channel{Channel::Combined};
+    NoiseFilter noise_filter{NoiseFilter::Off};
     double gain_db{};
     double dynamic_range_db{80};
     SettingsTab settings_tab{SettingsTab::Pool};
     bool wavefront_mode{};
+    bool show_diffuse{true};
     bool all_returns{true};
     bool move_sonar_mode{};
     bool position_dragging{};
@@ -240,6 +246,7 @@ struct Model {
     float camera_zoom{1.0F};
     bool show_particle_markers{true};
     bool help_open{};
+    std::string help_topic{"Start here"};
     bool camera_dragging{};
     bool settings_open{};
     std::vector<std::filesystem::path> saved_setups;
