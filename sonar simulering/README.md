@@ -1,5 +1,9 @@
 # Ping360 numerical sonar simulation
 
+Start with [Sonar theory](docs/sonar-theory.md) to read a scan and interpret
+position errors. See [Simulator architecture](docs/simulator-system.md)
+for the numerical model, tracking and assumptions specific to pools.
+
 **[Control guide](docs/controls.md)** covers each panel, how to interpret the
 image and which controls change measurements, estimates or only the display.
 Press **H** with a panel open for its section. CMake embeds the same guide
