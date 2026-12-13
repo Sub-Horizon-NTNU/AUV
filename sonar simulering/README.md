@@ -1,5 +1,8 @@
 # Ping360 numerical sonar simulation
 
+See the [candidate Ping360 setup for pool missions](docs/candidate-sonar-setup.md)
+for scan choices, drift correction, object search and the evidence behind them.
+
 Start with [Sonar theory](docs/sonar-theory.md) to read a scan and interpret
 position errors. See [Simulator architecture](docs/simulator-system.md)
 for the numerical model, tracking and assumptions specific to pools.

@@ -4,6 +4,10 @@ Use this folder for context that should travel with the `sonar` branch. Put open
 
 ## Resume on another PC
 
+The [candidate sonar setup](../sonar%20simulering/docs/candidate-sonar-setup.md)
+links the 36 m mission and CPU benchmarks. The proposed correction schedule
+still needs testing against logged DVL and Ping360 data.
+
 1. Check out `sonar` and sync with `origin/sonar`. Check the working tree before modifying files.
 2. Open [Sonar.code-workspace](../Sonar.code-workspace). For a fresh Windows checkout, follow the [VS Code setup instructions](../sonar%20simulering/README.md#vs-code-on-windows). The setup helper discovers locally installed GCC, GDB, CMake/CTest and Ninja and generates editor settings for that machine.
 3. Use the [project instructions](../sonar%20simulering/AGENTS.md) for code conventions and how much verification to run. Read the specialist instructions only when the task calls for them.
