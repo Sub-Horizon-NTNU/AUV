@@ -73,6 +73,73 @@ to 0.65 cm with 200 pings. The benchmark replaced the position at each
 accepted stop. A real system should weight the fix by its uncertainty.
 If DVL drift is smaller than sonar bias, a reset can make navigation worse.
 
+## What Incremental fit does
+
+The sonar sees echoes at different angles and distances. To locate itself,
+it needs to answer two questions. **Which way do the pool walls run relative
+to the vehicle? How far away is each wall?** Incremental fit uses the last
+accepted answer to the first question to speed up the search. It measures
+the distances again from the current scan.
+
+### Follow one movement
+
+Imagine a vehicle facing along the length of a 25 m wide pool. It measures
+10 m to the left wall and 15 m to the right wall. That puts it 2.5 m left
+of the centreline. Now it moves 1 m to the right without turning.
+
+| Measurement | First scan | Next scan |
+| --- | ---: | ---: |
+| Left wall | 10 m | 11 m |
+| Right wall | 15 m | 14 m |
+| Distance left of centreline, half the difference | 2.5 m | 1.5 m |
+
+The walls still run in the same direction. Searching every possible pool
+orientation again would spend most of the work rediscovering that fact.
+The changed echo distances reveal the sideways movement. The end walls
+give the second coordinate in the same way.
+
+If the vehicle also turns 5°, the viewer rotates the previous wall direction
+by 5° in the opposite direction in the sonar frame. The ±1° search is around
+**that prediction**. It limits the residual angle error the local search
+can handle, not how far the vehicle can turn.
+
+### Why the fit is faster
+
+| Step | Full fit | Successful incremental fit |
+| --- | --- | --- |
+| Find the wall directions | Test 90 orientations from 0° through 89°, then nine fine angles | Test nine angles within ±1° of the prediction in 0.25° steps |
+| Estimate wall distances | Fit the current echo peaks | Fit the current echo peaks |
+| Check the pool geometry | Compare opposing wall distances with the known dimensions | Same check, plus a complete XY fix consistent with predicted motion |
+
+The 90° interval covers all orientations of two perpendicular wall axes.
+Skipping the coarse search saves 90 of 99 orientation evaluations. Peak
+extraction, wall refinement and object detection still take time. In the
+[200-ping rolling test](benchmarks/timing.md), median inference fell
+from 95.1 to 18.0 ms, about **5.3 times faster**.
+
+### When it falls back
+
+Start with a full fit at launch. If the best local angle lies at the edge
+of the search, a wall pair is missing, or the position disagrees with
+predicted motion, the estimator retries the full search on the same data.
+This can cost more than starting with a full fit. A full search can still
+fail when walls are obscured. In the viewer, **Estimated pool** shows
+**local fit** when the shortcut succeeds. In a CSV log, compare
+`incremental_enabled` with `incremental_used` to count successful uses.
+
+### Scan timing is a separate choice
+
+**Incremental fit saves CPU time. It does not speed up the sonar head.**
+The viewer processes each supplied scan as a batch. The proposed rolling
+mode was tested separately in the headless benchmark. Once 200 bearings
+are available, each update replaces 20 and keeps 180. The fit uses all
+200. At the assumed cadence, the first sweep takes 16.5 s and the estimate
+can then refresh every 1.65 s. A wall behind the vehicle may still be based
+on a much older ping. Treat consecutive fixes as correlated.
+
+See [wall fitting and coordinates](simulator-system.md#estimate-walls-and-sonar-position)
+for the geometry and [viewer controls](controls.md#incremental-fit) to try it.
+
 ## Processing and failure handling
 
 1. Timestamp each ping and transform it into a common frame using estimated
@@ -86,10 +153,8 @@ If DVL drift is smaller than sonar bias, a reset can make navigation worse.
 4. Keep object tracks separate from navigation updates. Mark stale sectors
    and avoid counting overlapping fits as independent measurements.
 
-In a separate [rolling-window benchmark](benchmarks/timing.md) on a Core
-i9-13900K, median inference for 200 pings fell from 95.1 to 18.0 ms per
-update. At 400 it fell from 118.6 to 31.3 ms. Replacing 20 bearings takes
-about 1.65 s at the assumed cadence. These timings exclude tracking, motion
+At 400 pings, median inference fell from 118.6 to 31.3 ms per update.
+Both rolling tests ran on a Core i9-13900K and exclude tracking, motion
 estimation and hardware input. Ray tracing runs only in simulation.
 The 200-ping 360° window accepted 25/25 updates. A rotating 270° window
 with 300 pings accepted 19/25 and rejected two errors over 17 m.

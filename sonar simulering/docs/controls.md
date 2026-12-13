@@ -165,7 +165,13 @@ Scripted samples predefined poses. Estimated steering uses sonar fixes and falls
 Simultaneous uses one pose for the full scan. By angle uses 25 to 100 percent of a turn with changing poses. A partial sweep updates sooner but can miss an opposing wall.
 
 ### Incremental fit
-Playback settings toggles Incremental fit and Full fit for the next route or manual move. After a complete fix, the local search tests angles near the previous wall direction. A missing pair or inconsistent position triggers a full search. Estimated pool shows local fit when used.
+Choose **Incremental fit** in Playback settings to speed up the next route
+or manual move. The first complete fix establishes the wall directions.
+Later fits account for vehicle rotation, search near the predicted directions
+and measure wall distances again. **Estimated pool → local fit** confirms
+that the shortcut worked. If it fails, the estimator automatically runs a
+full search on the same scan. Choose **Full fit** to search from scratch
+every time. Both modes use the same ping count and scan duration.
 
 ### Calibration
 Timed routes start at rest. Calibration selects 400, 200 or 100 headings over a full turn. Fewer headings reduce waiting time but can miss wall support. A failed coarse fix retries at 400. Movement needs a usable position.
