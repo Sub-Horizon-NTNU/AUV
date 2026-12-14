@@ -144,6 +144,7 @@ struct Settings {
     double speckle_strength{}; // Blend between unit gain and correlated intensity fluctuations.
     double receiver_noise_mean{}; // Additive mean in relative energy per bin.
     unsigned receiver_seed{42};
+    unsigned receiver_sampling{}; // 1: post-envelope noise and stochastic water return.
     unsigned receiver_pulse_shaping{}; // 0: ideal bins, 1: experimental causal envelope response.
     ReturnModel return_model{ReturnModel::Reciprocal};
     // Effective geometric capture aperture, NOT a measured Ping360 transducer radius.
@@ -288,7 +289,8 @@ struct Ping {
  * Throws std::invalid_argument for invalid config or angle_grad outside [0,399].
  */
 // Short sector probes can reduce signal energy before receiver clipping.
-Ping simulate_ping(const Config &config, unsigned angle_grad, double signal_ratio = 1.0);
+Ping simulate_ping(const Config &config, unsigned angle_grad, double signal_ratio = 1.0,
+                   std::uint64_t acquisition = 0);
 
 /// Deterministic sparse point cloud inside the pool. MT19937 output is mapped explicitly
 /// to open-unit coordinates so the same seed produces the same positions across libraries.

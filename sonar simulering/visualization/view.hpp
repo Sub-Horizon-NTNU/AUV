@@ -8,14 +8,21 @@
 
 namespace viewer {
 
-enum class SonarImageMode { Display, RawSweep, CorrectedSweep };
+enum class SonarImageMode { Display, RawSweep, CorrectedSweep, Live, File, Map };
 
 struct SonarTexture {
     Texture2D texture{};
     Shader shader{};
     int footprint_location{-1};
     int palette_location{-1};
+    int tint_location{-1};
     unsigned revision{};
+    bool front_only{};
+    unsigned suppression{};
+    std::bitset<400> measured;
+    double range_m{};
+    std::string sample_summary;
+    bool native() const { return mode == SonarImageMode::Live || mode == SonarImageMode::File || mode == SonarImageMode::Map; }
     unsigned estimate_revision{};
     unsigned mission_headings{};
     double scan_reference{};
@@ -44,6 +51,7 @@ void update_sonar_texture(const Model &model, SonarTexture &image,
                           SonarImageMode mode = SonarImageMode::Display);
 void render_world(const Model &model, RenderTexture2D world, Font font);
 void draw_interface(Model &model, RenderTexture2D world, const SonarTexture &sonar_image,
-                    const SonarTexture *raw_comparison, Vector2 mouse, Font font, const Layout &layout);
+                    const SonarTexture *raw_comparison, Vector2 mouse, Font font, const Layout &layout,
+                    const SonarTexture *map_scan);
 
 } // namespace viewer

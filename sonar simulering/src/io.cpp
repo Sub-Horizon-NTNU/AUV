@@ -118,6 +118,7 @@ auto count_fields(Scene &config) {
         {"volume_scatterers", &config.settings.volume_scatterers},
         {"volume_seed", &config.settings.volume_seed},
         {"receiver_seed", &config.settings.receiver_seed},
+        {"receiver_sampling", &config.settings.receiver_sampling},
         {"receiver_pulse_shaping", &config.settings.receiver_pulse_shaping},
         {"receiver_span_db", &config.settings.receiver_span_db},
         {"edge_diffraction", &config.settings.edge_diffraction},

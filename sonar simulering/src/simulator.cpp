@@ -1001,7 +1001,7 @@ double unit_exponential(std::uint64_t key) {
     return -std::log(unit);
 }
 
-void apply_receiver_effects(const Config &config, Ping &ping) {
+void apply_receiver_effects(const Config &config, Ping &ping, std::uint64_t acquisition) {
     const auto &settings = config.settings;
     if (settings.speckle_strength == 0 && settings.receiver_noise_mean == 0) {
         return;
@@ -1018,6 +1018,7 @@ void apply_receiver_effects(const Config &config, Ping &ping) {
                                 (0x9e3779b97f4a7c15ULL * (1 + heading * 2048ULL + bin)));
     };
     const unsigned heading = ping.angle_grad;
+    const auto sequence = settings.receiver_sampling ? mix_receiver_key(acquisition) : 0;
     for (std::size_t i = 0; i < ping.profile.size(); ++i) {
         auto &bin = ping.profile[i];
         if (settings.speckle_strength > 0 && (bin.direct_intensity > 0 || bin.multipath_intensity > 0)) {
@@ -1035,7 +1036,7 @@ void apply_receiver_effects(const Config &config, Ping &ping) {
         }
         if (settings.receiver_noise_mean > 0 && bin.center_range_m >= minimum_range_m) {
             bin.receiver_noise = settings.receiver_noise_mean *
-                                 sample(heading, i, 0xd1b54a32d192ed03ULL);
+                                 sample(heading, i, sequence ^ 0xd1b54a32d192ed03ULL);
         }
     }
 }
@@ -1081,6 +1082,7 @@ void shape_receiver_profile(const Settings &settings, std::vector<RangeBin> &pro
     RangeBin previous{};
     for (auto &bin : profile) {
         for (const auto channel : channels) {
+            if (settings.receiver_sampling && channel == &RangeBin::receiver_noise) continue;
             bin.*channel = input_gain * (bin.*channel) + decay * (previous.*channel);
         }
         previous = bin;
@@ -1465,6 +1467,7 @@ void validate(const Config &config) {
     require_count(config.settings.receiver_span_db, 0, 120, "receiver_span_db");
     require_count(config.settings.edge_diffraction, 0, 1, "edge_diffraction");
     require_count(config.settings.receiver_pulse_shaping, 0, 1, "receiver_pulse_shaping");
+    require_count(config.settings.receiver_sampling, 0, 1, "receiver_sampling");
     require_range(config.settings.water_current_x_m_s, -1, 1, "water_current_x_m_s");
     require_range(config.settings.water_current_y_m_s, -1, 1, "water_current_y_m_s");
     require_range(config.settings.water_time_s, 0, 3600, "water_time_s");
@@ -1544,7 +1547,7 @@ bool Echo::is_multipath() const {
     return kind == EchoKind::Surface && interaction_count > 1;
 }
 
-Ping simulate_ping(const Config &config, unsigned angle_grad, double signal_ratio) {
+Ping simulate_ping(const Config &config, unsigned angle_grad, double signal_ratio, std::uint64_t acquisition) {
     validate(config);
     require_range(signal_ratio, 0, 1, "signal_ratio");
     require_count(angle_grad, 0, 399, "angle_grad");
@@ -1673,7 +1676,15 @@ Ping simulate_ping(const Config &config, unsigned angle_grad, double signal_rati
         const double range = ping.profile[bin].center_range_m;
         const double spreading_range = std::max(reference_range_m, range);
         const double spreading = reference_range_m / spreading_range;
-        ping.profile[bin].volume_intensity +=
+        // Modulate only distributed scatter. A unit-mean field preserves the
+        // expected shell energy and stays independent of discrete targets.
+        double modulation = 1;
+        if (config.settings.receiver_sampling && config.settings.speckle_strength > 0) {
+            const auto key = mix_receiver_key(acquisition) ^ mix_receiver_key(config.settings.receiver_seed) ^
+                             (0x243f6a8885a308d3ULL + angle_grad*2048ULL + bin);
+            modulation += config.settings.speckle_strength * (unit_exponential(key)-1);
+        }
+        ping.profile[bin].volume_intensity += modulation *
             config.settings.water_backscatter_per_m * fan_solid_angle * range * range *
             water_width[bin] * spreading * spreading * spreading * spreading *
             std::exp(-2 * config.settings.absorption_per_m * range);
@@ -1688,7 +1699,7 @@ Ping simulate_ping(const Config &config, unsigned angle_grad, double signal_rati
         }
         for (auto &echo : ping.echoes) echo.relative_intensity *= signal_ratio;
     }
-    apply_receiver_effects(config, ping);
+    apply_receiver_effects(config, ping, acquisition);
     shape_receiver_profile(settings, ping.profile);
     digitize(settings, ping.profile);
     for (auto &echo : ping.echoes) {

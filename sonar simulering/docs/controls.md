@@ -3,7 +3,7 @@
 ## Start here
 
 ### Follow a single ping
-Choose Top and Align sonar. Choose Raw returns and All. Click a bright wall, then open Details and play a pulse in Ray paths. The head sends a narrow fan, about 2 degrees across and 25 degrees vertically. A full image combines many headings.
+Choose Top and Align sonar. Choose Model and All. Click a bright wall, then open Details and play a pulse in Ray paths. The head sends a narrow fan, about 2 degrees across and 25 degrees vertically. A full image combines many headings.
 
 ### Why ghosts appear
 Each return goes on the transmitting bearing at half its total travel distance. An 8 m round trip appears at 4 m. A bounce extending that trip to 12 m appears at 6 m, even if the wall is still at 4 m. Reducing range cuts late arrivals but leaves shorter ghosts.
@@ -13,11 +13,17 @@ Display changes pixels. Estimated pool changes wall selection. Object filter cha
 
 ## Pool
 
+### Load a pool
+Open Settings → Pool → Pools... Choose an Aberdeen file number and either Baseline or RX fit to case 01. Both use the same 6 x 3 m empty pool. Select A to G for the 5 x 5 m Confined-MSIS tank. The viewer loads matching files from output/ping-study if available. Drop a .cfg onto the window to open another scene. These actions replace the draft and stop playback of routes or missions.
+
+### Adjust values
+Drag a slider or use minus and plus for small steps. Resizing the pool preserves the relative sonar position. Use Apply draft to recalculate. Water scattering, particle strength, receiver noise and floor use logarithmic scales. Noise and water can reach Off at the left end.
+
 ### Dimensions and pose
 Length X, width Y and depth Z are metres. Sonar X and Y start at the pool corner. Z is height above the floor. Coords instead reports offsets from the centre. Move sonar switches to the pool top view. Drag the hull or TX / RX and release to recalculate. The preview keeps the rotated hull within the pool. A red marker means an obstacle blocks the drop.
 
 ### Objects and Moving
-Choose up to 30 objects. Moving selects how many can change position with scene time. Fixed boxes give simple faces. Classic mix adds curved targets and plates. Mixed materials varies size, rotation, reflection and roughness. Irregular mix adds asymmetric prisms. Next seed changes the generated scene.
+Choose up to 30 objects. Settings → Current → Moving selects how many can change position with scene time. Fixed boxes give simple faces. Classic mix adds curved targets and plates. Mixed materials varies size, rotation, reflection and roughness. Irregular mix adds asymmetric prisms. Next seed changes the generated scene.
 
 ### RoboSub 2026
 Cycle Layout to RoboSub practice or finals, then Apply draft. Top shows the handbook layout with approximate station positions. Practice includes the semi-final courses A and D. Finals joins A, B1 and B2. Divider lines are map annotations. The counter and object scores use individual physical parts. Select Move sonar to inspect another area.
@@ -37,7 +43,7 @@ Choose Compact, Twin hull or Tapered, then Apply draft. AUV close-up follows the
 Lowering the mount lets the deck intercept more downward rays. Try 9 cm and 40 cm at the same heading. Check Side and Wavefront, then compare Profile. A hull echo inside 0.75 m can be blanked while the hull still blocks a more distant return.
 
 ### Object refraction
-Add objects and choose receiver paths under Scatter. The speed offset applies to an experimental water layer near object surfaces. Minus bends a direct diffuse path toward the normal inside the layer. Plus bends it away. Click the number to turn the layer off and apply.
+Add objects and choose receiver paths under Scatter. The speed offset applies to an experimental water layer near object surfaces. Minus bends a direct diffuse path toward the normal inside the layer. Plus bends it away. Set Layer to zero and apply to turn it off.
 
 ### Where to look
 Inspect Ray paths and Details for a refracted object echo. Only direct diffuse object returns use the layer. The diagnostic Wavefront remains straight between contacts. Use Scatter and Diffraction for a different effect around edges.
@@ -62,12 +68,15 @@ In receiver paths a blocked diffuse return can detour via one edge of a box, pla
 Flow X and Y are velocities in pool axes in m/s. Water time selects a snapshot. A flow of 0.02 m/s moves the scattering pattern by 0.20 m over 10 seconds. The model moves water scatter, leaving the sonar pose fixed.
 
 ### Compare snapshots
-Apply Gentle flow preset at time zero. Inspect Raw returns and Volume. Advance time 10 s and Apply draft again. Check Coords for a change in position error. With water and particles both off, the scattering pattern has no signal to move.
+Apply Gentle flow preset at time zero. Inspect Model and Volume. Advance time 10 s and Apply draft again. Check Coords for a change in position error. With water and particles both off, the scattering pattern has no signal to move.
 
 ### Isolate drift
 Changing time can also change receiver noise. Start with Receiver effects off and stationary objects. For vehicle drift use route motion bias instead.
 
 ## Receiver
+
+### Fixed noise and Live noise
+Live noise changes the electronic background and water speckle with the acquisition number on each scan. It leaves electronic noise outside the pulse shaping stage. Fixed noise repeats at the same pose, scene time and seed. Neither setting reproduces the measured electronics exactly.
 
 ### 8-bit trial and Effects off
 The trial combines shaped pulse, tapered beam, speckle, additive noise and a logarithmic 8-bit stage. Effects off disables those five effects. Apply draft after changing them. To test digitization alone start with Effects off and enable only the 8-bit span.
@@ -90,7 +99,7 @@ Toggle each independently. Echo groups strong interior returns. Shadow looks for
 This percentage controls track persistence. Raising it requires more evidence for display. It is neither a distance tolerance nor a probability of a correct detection. Use Coords and Scan for a single still image.
 
 ### Stack 3 still scans
-Stop the route, use simultaneous capture and set Moving to zero. The median per sample across three snapshots suppresses isolated spikes in the combined view and contour input. Stable ghosts can survive. Use single scan restores the original. Invert raw contrast only changes brightness polarity.
+Stop the route, use simultaneous capture and set Current → Moving to zero. The median per sample across three snapshots suppresses isolated spikes in the combined view and contour input. Stable ghosts can survive. Use single scan restores the original. Invert raw contrast only changes brightness polarity.
 
 ### Short-pulse rescan
 Recheck up to eight candidate sectors with half the pulse duration and signal energy. This can separate close returns but lose weak ones. Compare the grey original and white rescan in Profile. The full sweep still supplies the walls.
@@ -101,7 +110,7 @@ Pauses the route and repeats three narrow scans around an eligible nearby target
 ## Saved
 
 ### Save current setup
-Apply draft before saving. This stores the active scene, receiver, filter choices, route and selected view settings. Newer and Older browse snapshots. Load selected restores a setup and recalculates. Reload config reads the launch configuration.
+Apply draft before saving. This stores the active scene, receiver, filter choices, route and selected view settings. Newer and Older browse snapshots. Load selected restores a setup and recalculates. Reload reads the launch configuration.
 
 ### Reproduce an experiment
 Record both seeds, pose, water time, layout, pulse width, filter strength and motion mode. A setup does not store track history, the three-scan stack or the display noise filter. For measured results use Test and keep its CSV.
@@ -109,7 +118,7 @@ Record both seeds, pose, water time, layout, pulse width, filter strength and mo
 ## Display
 
 ### Viewport
-Hide sonar gives the world view the full width. Acquisition, localization and mission decisions continue. Show sonar restores the image. Compare motion needs both panels.
+Hide sonar gives the world view the full width. Acquisition, localization and mission decisions continue. Show sonar restores the image. Compare needs both panels.
 
 Autonomy opens Mission and switches the RoboSub top view to the planner map. Choose a course in Mission if needed. Click Autonomy again to return to the simulated scene.
 
@@ -120,10 +129,10 @@ Click the palette to cycle Ping360 Classic, Monochrome and Grayscale. The legend
 Gain shifts brightness in decibels. A wider display span brings weaker returns into view. Both use the strongest combined bin as the reference. Keep them fixed for visual comparisons. Receiver span instead controls quantization before estimation.
 
 ### Noise filter
-Off shows the original combined image. Light and Strong subtract 1.5 or 3 times the lower quartile of positive samples per ping. Sparse pings pass unchanged. Strong can erase weak objects. This affects Raw returns / All and both Compare motion images only. Profile, estimates and test results use the original measurements.
+Off shows the original combined image. Light and Strong subtract 1.5 or 3 times the lower quartile of positive samples per ping. Sparse pings pass unchanged. Strong can erase weak objects. This affects Model / All and both motion comparison images only. Profile, estimates and test results use the original measurements.
 
 ### Near clutter and Mute hull (sim)
-In Raw returns / All or Compare motion, try Near clutter first. At each range it subtracts the lower median intensity across the current scan before motion compensation. It uses at least 16 populated headings, includes measured zeros and fades the subtraction from 5 to 6 m. A small target can stand out against the shared water return. Broad targets covering half a sweep or more can also fade, especially in narrow sectors. Check the original image for shadows.
+In Model / All or motion comparison, try Near clutter first. At each range it subtracts the lower median intensity across the current scan before motion compensation. It uses at least 16 populated headings, includes measured zeros and fades the subtraction from 5 to 6 m. A small target can stand out against the shared water return. Broad targets covering half a sweep or more can also fade, especially in narrow sectors. Check the original image for shadows.
 
 Mute hull (sim) subtracts the received share of paths that contacted the vehicle, including indirect paths. It uses simulator labels unavailable to a real receiver. It leaves occlusion in place and cannot recover detail lost to clipping. With both options enabled, hull subtraction comes first. Both default to off and are saved in setups. Neither changes Profile, isolated channels, estimates or test results.
 
@@ -141,14 +150,25 @@ By angle uses the selected ping's pose for the hull and ray paths. During rotati
 A sampled front shows where emitted sound could travel. Cyan is incident and amber has reflected. Arrows indicate local direction. Green dots illustrate scattering. Diffuse cycles through Auto, Off and Full. Auto shows 8 of 64 directions per contact when more than three pulses overlap. Full shows all sampled directions that have not hit another surface. These choices only change the drawing.
 
 ### Camera
-Drag in 3D to orbit and use the wheel to zoom. Reset restores the view. Top and Side isolate horizontal and vertical motion. Align sonar rotates the top view so local +X is up and +Y is left, matching the image. Pool frame restores the world axes.
+Drag in 3D to orbit and use the wheel to zoom. Align sonar keeps the projection. Top and Autonomy put forward up and left to port. Side puts forward to the right and local height up. The 3D camera looks forward relative to sonar yaw. Reset restores that angle. Pool frame returns to world axes.
 
 ## Sonar image
 
-### Raw returns and Profile
+### Raw
+Raw stores one intensity row per bearing. Snapshot is a precomputed initial image. Select Scan to start a fresh buffer. Pause and resume keep the previous rows. Moving without scanning leaves old bearings where they were. During Mission the head writes each transit and stationary ping. Changing the scene or receiver scale can reset the buffer.
+
+Raw uses a fixed palette scale. With 8-bit RX off, simulated energy uses a fixed 100 dB display span above the receiver floor. Gain, span, noise filters, motion correction and peak enlargement apply to processed views. Use Inspect to check an individual sample. Small screens can skip narrow returns.
+
+### Filtered
+Raw and Filtered share the same measured bearings, range bins and scale. Light caps a sample at the median of three neighbouring range samples including itself. Strong uses five. This can erase a narrow echo. A zero stays zero. No new bearings, gain or movement are introduced. Display filters for Model are separate.
+
+### Recording
+Drop an Aberdeen CSV or Confined-MSIS A-G result.txt onto the viewer. Raw → Compare shows both sources unfiltered. Overlay requires equal ranges. Cyan is simulated, red is measured and white shows overlap. Replay uses 40 rows per simulated second. Pause to recompute walls and object candidates using received file bytes alone. Broad edges favours the leading edge of strong wide returns. Walls and Objects toggle the annotations independently. Profile and Estimate still use simulation data.
+
+### Model and Profile
 All combines direct, multipath, water and receiver noise. Direct, Multipath and Volume isolate simulated contributions for diagnosis. A real scan supplies combined intensity. Click the image and inspect Profile to see how energy varies with range at that heading.
 
-### Estimated pool
+### Estimate
 The viewer takes up to 24 strong peaks per heading. It looks for perpendicular wall families with support across headings and checks opposing walls against the configured pool length and width. White segments show fitted support. A ghost can fit too. Missing support can yield partial walls or a raw fallback.
 
 ### Relaxed, Balanced and Strict
@@ -157,10 +177,13 @@ These presets require at least 14, 18 or 26 supporting headings respectively, al
 ### Last seen
 In Estimated pool a grey Last seen marker is a remembered pool position projected into the current sonar frame. Scanning elsewhere does not count as a miss. A new observation can refresh the track, while clear passes without a match reduce confidence. Memory expires after two nominal rotations worth of route updates without coverage. Moving objects may have left their last position.
 
-### Compare motion
-Choose By angle first. The left image plots fresh bearings. The right projects samples into the final ping frame using simulated poses. History retains older bearings for up to eight updates and fades them. Turn it off to compare only fresh samples. Old objects can leave ghosts. History never feeds the estimator.
+### Compare
+Choose Route → By angle, then Model → Compare. The left image plots fresh bearings. The right projects samples into the final ping frame using simulated poses. History retains older bearings for up to eight updates and fades them. Turn it off to compare only fresh samples. Old objects can leave ghosts. History never feeds the estimator.
 
 ## Mission
+
+### Autonomy layers
+Sonar draws the last complete sweep with an accepted fix at its estimated pose. It stays there during transit. Edges shows inferred outlines. Truth shows the simulated course geometry in amber. These switches only change the map.
 
 ### Reading Autonomy
 Circles show the planned search zones. Purple marks the current zone and hypotheses. Red dots are obstacle inputs. Shaded red cells are excluded by the last plan, including clearance and assumed task footprints. Dark teal shows cells explored by Dijkstra. Unknown space may still be traversable.
@@ -183,6 +206,8 @@ The bottom row gives station centre error or the reason for a missing estimate. 
 
 ## Play and timing
 
+Scan controls the head, speed and pulse playback. Pulse sets the time window, display duration and pulse width. Route groups calibration, path and motion options.
+
 ### Play pulse, Replay and Loop
 Play pulse follows one transmission. Replay restarts it. Loop repeats playback. Display cycle sets animation seconds and View window selects how many physical milliseconds to show. Relative energy fade illustrates attenuation. These controls leave received samples unchanged.
 
@@ -204,7 +229,7 @@ Scripted samples predefined poses. Estimated steering uses sonar fixes and falls
 Simultaneous uses one pose for the full scan. By angle uses 25 to 100 percent of a turn with changing poses. A partial sweep updates sooner but can miss an opposing wall.
 
 ### Incremental fit
-Choose **Incremental fit** in Playback settings to speed up the next route
+Choose **Incremental fit** in Route to speed up the next route
 or manual move. The first complete fix establishes the wall directions.
 Later fits account for vehicle rotation, search near the predicted directions
 and measure wall distances again. **Estimated pool → local fit** confirms

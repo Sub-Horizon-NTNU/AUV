@@ -4,6 +4,12 @@ Use this folder for context that should travel with the `sonar` branch. Put open
 
 ## Resume on another PC
 
+For recorded scans, start with [dataset presets and detector results](../sonar%20simulering/docs/aberdeen.md).
+Recordings live locally in output/ping-study. Raw and Filtered use acquired
+rows. Model and Estimate use simulation profiles. The Aberdeen RX fit and
+broad-edge detector were tuned on the measured set. Validate with new
+scans before interpreting position errors or object matches as hardware accuracy.
+
 For Mission, start with [Sonar autonomy](../sonar%20simulering/docs/autonomy.md).
 Keep station truth in scoring. The stationary sweep supplies the wall fix and
 target candidates. Transit pings are previews. See the worked Recon result

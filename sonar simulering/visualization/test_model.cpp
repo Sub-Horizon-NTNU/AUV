@@ -6,6 +6,7 @@
 #include <chrono>
 #include <exception>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 
@@ -147,6 +148,70 @@ void estimated_route_steers_from_the_fix() {
     missing.set_route_control(viewer::RouteControl::Estimated);
     missing.set_route_playing(true);
     check(!missing.route_playing, "estimated route waits for an initial two-axis fix");
+}
+
+void raw_ping_rows() {
+    viewer::Model model({});
+    model.set_angle(399);
+    model.set_scan_playing(true);
+    model.advance_scan(0.05);
+    check(model.raw.present.count()==3 && model.raw.present[399] &&
+          model.raw.present[0] && model.raw.present[1], "live acquisition keeps intermediate pings across zero");
+    const auto before = model.raw.bytes;
+    const auto revision = model.raw.revision;
+    const auto pose = model.config.pose.position_m;
+    check(model.move_stationary({pose.x+0.1,pose.y,pose.z}) && model.raw.revision==revision &&
+          model.raw.bytes==before, "moving and recomputing a snapshot cannot change raw history");
+    model.set_scan_playing(true);
+    model.advance_scan(0.026);
+    check(model.raw.present.count()==4 && model.raw.present[2] &&
+          std::equal(before.begin(),before.begin()+2*model.raw.bins,model.raw.bytes.begin()),
+          "only the next acquired bearing updates");
+
+    std::ostringstream csv;
+    for (unsigned h=100; h<=300; ++h) {
+        csv << "   " << h;
+        for (unsigned i=0; i<1200; ++i) csv << ';' << ((h+i)%256);
+        csv << "\r\n\r\n";
+    }
+    viewer::PoolRecording rec;
+    std::istringstream input(csv.str());
+    rec.load(input,"test");
+    check(rec.frame.present.count()==201 && rec.frame.bytes[0]==200 &&
+          rec.frame.bytes[100*1200+155]==255 && rec.frame.bytes[300*1200+1199]==(300+1199)%256,
+          "CSV bytes map to the forward half without rescaling");
+    rec.replay();
+    rec.advance(0.025);
+    check(rec.frame.present.count()==1 && rec.frame.present[100],"replay reveals exactly one CSV row");
+    std::istringstream broken("100;256");
+    bool rejected = false;
+    try { rec.load(broken,"bad"); } catch (const std::invalid_argument &) { rejected = true; }
+    check(rejected && rec.frame.present.count()==1 && rec.name=="test","failed import preserves active file");
+    const auto examples = std::filesystem::path(__FILE__).parent_path().parent_path()/"examples";
+    model.load_pool(examples/"confined-msis.cfg",'C');
+    check(model.raw.range_m==10 && model.raw.bins==237 &&
+          model.config.pose.position_m.x==0.5 && model.config.pose.position_m.y==0.5,
+          "selecting a tank station replaces the pool, pose and raw range");
+    model.load_pool(examples/"aberdeen-rx.cfg");
+    check(model.raw.range_m==7 && model.raw.bins==1200 && model.config.settings.receiver_sampling &&
+          model.config.pool.length_m==6 && model.config.pool.width_m==3,
+          "switching pool reloads the receiver and matches the recording scale");
+
+    std::ostringstream packet;
+    packet << "PingData1\nAngle interval: 3.60\nAngle: 216.90\nMin Range(dm): 0\n"
+              "Max Range(dm): 100\nData Count: 237\nBeam Data: ";
+    for (int i=0; i<237; ++i) packet << (i==50 ? 255 : 0) << ' ';
+    std::istringstream msis(packet.str());
+    rec.load(msis,"result.txt");
+    check(rec.msis && rec.frame.present.count()==1 && rec.frame.present[241] &&
+          rec.frame.bytes[241*237+50]==255, "sparse bearings stay sparse");
+    for (unsigned level : {1U,2U}) {
+        auto filtered = rec.frame.bytes;
+        viewer::suppress_spikes(filtered,237,level);
+        check(filtered[241*237+50]==0 &&
+              std::equal(filtered.begin(),filtered.end(),rec.frame.bytes.begin(),
+                  [](auto a, auto b) { return a<=b; }), "filter never adds signal to the received rows");
+    }
 }
 
 void sonar_mission_planning() {
@@ -560,6 +625,7 @@ int main() {
         stationary_contour_stack_uses_independent_frames();
         object_orbit_selects_target_and_counts_scans();
         estimated_route_steers_from_the_fix();
+        raw_ping_rows();
         sonar_mission_planning();
         timed_route_calibrates_before_moving();
         saved_setups_restore_scene_and_viewer_options();
@@ -594,8 +660,9 @@ int main() {
                  {0, 1, 0}, "sonar left must map to local +Y (screen left)");
         }
         model.config.pose = original_pose;
+        const auto original_projection = model.projection;
         model.align_with_sonar();
-        check(model.projection == viewer::Projection::Top && model.sonar_aligned &&
+        check(model.projection == original_projection && model.sonar_aligned &&
                   model.scan_revision == original_revision,
               "alignment changes only the view and preserves the scan cache");
         auto config = model.config;

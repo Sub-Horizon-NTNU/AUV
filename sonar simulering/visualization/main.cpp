@@ -58,6 +58,8 @@ struct GraphicsResources {
 int main(int argc, char **argv) {
     try {
         std::filesystem::path config_path;
+        std::filesystem::path recording_path;
+        bool raw_view = false;
         std::filesystem::path screenshot_path;
         bool smoke_test = false;
         bool wavefront_mode = false;
@@ -89,6 +91,7 @@ int main(int argc, char **argv) {
         unsigned calibration_step = 0;
         bool precise_object = false;
         bool compare_motion = false;
+        bool overlay = false, plateau = false;
         bool test_panel = false;
         bool test_percentiles = false;
         bool returns = false;
@@ -98,7 +101,15 @@ int main(int argc, char **argv) {
         bool autonomy = false, hide_sonar = false;
         for (int index = 1; index < argc; ++index) {
             const std::string argument = argv[index];
-            if (argument == "--smoke-test") {
+            if (argument == "--ping-csv" && index + 1 < argc) {
+                recording_path = argv[++index];
+            } else if (argument == "--overlay") {
+                overlay = true;
+            } else if (argument == "--plateau") {
+                plateau = true;
+            } else if (argument == "--raw") {
+                raw_view = true;
+            } else if (argument == "--smoke-test") {
                 smoke_test = true;
             } else if (argument == "--benchmark-frames" && index + 1 < argc) {
                 const std::string value = argv[++index];
@@ -210,7 +221,7 @@ int main(int argc, char **argv) {
                        "[--screenshot FILE.png] [--width N --height N] [--guide] [--scan360] "
                        "[--align-sonar] [--returns] [--details] [--move-sonar] [--vehicle] "
                     "[--display] [--denoise] [--sweep-coverage N] [--compare-motion] [--mission] "
-                    "[--autonomy] [--hide-sonar]\n"
+                    "[--autonomy] [--hide-sonar] [--raw] [--ping-csv FILE] [--overlay] [--plateau]\n"
                        "Interactive stationary Ping360 model. Illustrative defaults if no config.\n"
                        "Arrows: angle/echo, Space: pause, Escape: close.\n"
                        "Smoke test renders 8 frames then exits. Screenshot is written only when "
@@ -289,7 +300,7 @@ int main(int argc, char **argv) {
         model.show_autonomy = autonomy;
         if (autonomy) {
             model.projection = viewer::Projection::Top;
-            model.sonar_aligned = false;
+            model.sonar_aligned = align_sonar;
             model.transport_tab = viewer::TransportTab::Mission;
         }
         model.compare_motion = compare_motion && !hide_sonar && !autonomy;
@@ -338,6 +349,14 @@ int main(int argc, char **argv) {
         }
         GraphicsResources graphics;
         SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT);
+        if (raw_view) {
+            model.raw_view = true;
+            model.set_estimated_pool(false);
+        }
+        if (!recording_path.empty()) model.load_recording(recording_path);
+        if (plateau && !model.recording.data.empty() && !model.recording.msis)
+            model.analyze_file(viewer::RecordingFit::Plateau);
+        model.map_truth = model.map_sonar = model.compare_overlay = overlay;
         InitWindow(window_width, window_height, "Ping360 - Follow the sound");
         if (!IsWindowReady()) {
             throw std::runtime_error("raylib could not create a graphics window");
@@ -362,6 +381,19 @@ int main(int argc, char **argv) {
         double render_cpu_ms = 0;
         double submit_cpu_ms = 0;
         while (!WindowShouldClose()) {
+            if (IsFileDropped()) {
+                const auto files = LoadDroppedFiles();
+                try {
+                    if (files.count) {
+                        const auto path = std::filesystem::u8path(files.paths[0]);
+                        if (path.extension()==".cfg") model.load_pool(path);
+                        else model.load_recording(path);
+                    }
+                } catch (const std::exception &e) {
+                    model.status = e.what();
+                }
+                UnloadDroppedFiles(files);
+            }
 #ifdef _WIN32
             if (!smoke_test && !benchmark_frames &&
                 viewer::memory_pressure(model.wavefront_mode, model.scan_playing,
@@ -414,7 +446,8 @@ int main(int argc, char **argv) {
             const Vector2 mouse = GetMousePosition();
             const double elapsed = mission && benchmark_frames ? 1.0 / 60 : GetFrameTime();
             model.tick(elapsed * model.simulation_speed);
-            const bool comparing = !model.hide_sonar && model.compare_motion && model.sweep.has_value();
+            const bool pool_pair = model.comparing_recording();
+            const bool comparing = !model.hide_sonar && model.compare_motion && (model.sweep || pool_pair);
             const auto render_begin = std::chrono::steady_clock::now();
             if (!comparing && model.projection == viewer::Projection::Perspective) {
                 viewer::render_world(model, graphics.world, graphics.font);
@@ -424,14 +457,19 @@ int main(int argc, char **argv) {
                                  .count();
             if (!model.hide_sonar)
                 viewer::update_sonar_texture(model, graphics.sonar_image,
+                    pool_pair ? viewer::SonarImageMode::File :
                     comparing ? viewer::SonarImageMode::CorrectedSweep : viewer::SonarImageMode::Display);
             if (comparing) {
-                viewer::update_sonar_texture(model, graphics.raw_comparison, viewer::SonarImageMode::RawSweep);
+                viewer::update_sonar_texture(model, graphics.raw_comparison,
+                    pool_pair ? viewer::SonarImageMode::Live : viewer::SonarImageMode::RawSweep);
             }
+            const bool map_scan = !comparing && model.autonomy_visible() && model.map_sonar &&
+                                  model.mapped_scan.present.any();
+            if (map_scan) viewer::update_sonar_texture(model, graphics.raw_comparison, viewer::SonarImageMode::Map);
             BeginDrawing();
             viewer::draw_interface(model, graphics.world, graphics.sonar_image,
                                    comparing ? &graphics.raw_comparison : nullptr, mouse,
-                                   graphics.font, layout);
+                                   graphics.font, layout, map_scan ? &graphics.raw_comparison : nullptr);
             submit_cpu_ms += std::chrono::duration<double, std::milli>(
                                  std::chrono::steady_clock::now() - render_begin)
                                  .count();

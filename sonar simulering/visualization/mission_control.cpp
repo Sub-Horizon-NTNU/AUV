@@ -55,7 +55,8 @@ void Model::start_mission() {
     set_scan_playing(false);
     set_route_control(RouteControl::Estimated);
     projection = Projection::Top;
-    move_sonar_mode = position_dragging = sonar_aligned = compare_motion = false;
+    move_sonar_mode = position_dragging = compare_motion = show_recording = false;
+    mapped_scan.clear(0,0);
     live_ping_preview = false;
     channel = Channel::Combined;
     estimated_pool = false;
@@ -67,6 +68,7 @@ void Model::start_mission() {
     scene_position_count = 0;
     scene_object_errors = {};
     mission.reset(config.varied_obstacles);
+    raw.clear(config.settings.range_samples,config.settings.max_range_m);
     mission.launch_yaw_deg = config.pose.yaw_deg;
     object_tracks.clear();
     scan_position_error_m.reset();
@@ -356,10 +358,12 @@ void Model::advance_mission(double seconds) {
             if (m.trail.empty() || distance(m.trail.back(),m.position) > 0.15) m.trail.push_back(m.position);
             m.pending_s -= interval;
             m.seconds += interval;
-            emit_mission_front((ping.angle_grad + moved + 1) % 400);
+            const auto heading = (ping.angle_grad + 1) % 400;
+            emit_mission_front(heading);
+            ping = sonar::simulate_ping(config,heading,1,++acquisition);
+            raw.receive(heading,ping.profile,config.settings);
         }
         if (moved) {
-            ping = sonar::simulate_ping(config, (ping.angle_grad + moved) % 400);
             select_range(0);
             replace_front(make_wavefront(config, ping.angle_grad, 8, 64));
             auto &row = scan[ping.angle_grad];

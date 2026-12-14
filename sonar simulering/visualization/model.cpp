@@ -658,10 +658,14 @@ void Model::install_snapshot(ScanSnapshot snapshot, bool preserve_playback, bool
         snapshot.config.obstacle_time_s != config.obstacle_time_s ||
         snapshot.config.settings.water_time_s != config.settings.water_time_s;
     if (!preserve_playback && !mission.zones.empty()) {
+        mapped_scan.clear(0,0);
         const auto speed = mission.speed_limit;
         mission = {};
         mission.speed_limit = speed;
     }
+    const bool new_scale = config.settings.receiver_sampling != snapshot.config.settings.receiver_sampling ||
+                           config.settings.receiver_floor != snapshot.config.settings.receiver_floor ||
+                           config.settings.receiver_span_db != snapshot.config.settings.receiver_span_db;
     config = snapshot.config;
     if (!preserve_playback) {
         orbit_waypoints.reset();
@@ -674,6 +678,12 @@ void Model::install_snapshot(ScanSnapshot snapshot, bool preserve_playback, bool
     draft = next_draft;
     ping = std::move(snapshot.ping);
     scan = std::move(snapshot.profiles);
+    if (!scan_revision || new_scale || (!preserve_playback && !keep_tracking) ||
+        raw.bins != config.settings.range_samples || raw.range_m != config.settings.max_range_m) {
+        raw.clear(config.settings.range_samples,config.settings.max_range_m);
+        for (unsigned h = 0; h < scan.size(); ++h) raw.receive(h,scan[h],config.settings);
+        raw.snapshot = true;
+    }
     object_stack.reset();
     scan_heading_step = snapshot.stationary_step;
     sweep = std::move(snapshot.sweep);
@@ -1109,8 +1119,9 @@ bool Model::move_stationary(sonar::Vec3 position) {
                                             wall_prior(candidate), 0, object_evidence, short_rescan, sweep_coverage);
         install_snapshot(std::move(snapshot), false, true);
         set_scan_playing(false);
-        status = estimate_rejected ? estimate.message : sweep ? "Sonar moved. Sector updated."
-                                                             : "Stationary sonar moved. Full scan updated.";
+        status = raw_view ? "Sonar moved. Raw bearings held. Select Scan to refresh them." :
+                 estimate_rejected ? estimate.message : sweep ? "Sonar moved. Sector updated."
+                                                              : "Stationary sonar moved. Full scan updated.";
         return true;
     } catch (const std::exception &failure) {
         error = true;
@@ -1119,7 +1130,46 @@ bool Model::move_stationary(sonar::Vec3 position) {
     }
 }
 
+void Model::load_pool(const std::filesystem::path &path, char station,
+                      const std::filesystem::path &recording_path) {
+    try {
+        auto candidate = sonar::read_config(path);
+        if (station) {
+            // X from the left, Y from the bottom of the published 5 m tank.
+            // F and G have no dimension arrows and are visual estimates.
+            constexpr std::array<PointXY,7> positions{{
+                {4.50,1.80},{2.30,2.90},{0.50,0.50},{1.80,0.50},
+                {4.15,0.60},{0.85,0.80},{0.50,2.30}}};
+            const auto &pos = positions.at(static_cast<std::size_t>(station-'A'));
+            candidate.pose.position_m.x = pos[0];
+            candidate.pose.position_m.y = pos[1];
+        }
+        if (mission.active()) stop_mission();
+        set_route_playing(false);
+        set_scan_playing(false);
+        if (!apply(candidate,0)) return;
+        msis_station = station;
+        config_path = path;
+        compare_motion = show_recording = show_autonomy = false;
+        filtered_view = front_only = hide_sonar = false;
+        set_estimated_pool(false);
+        raw_view = true;
+        transport_tab = TransportTab::Play;
+        settings_open = false;
+        settings_tab = SettingsTab::Pool;
+        status = "Loaded " + path.filename().string();
+        if (!recording_path.empty()) {
+            if (std::filesystem::exists(recording_path)) load_recording(recording_path);
+            else status += " | Drop " + recording_path.filename().string() + " to compare.";
+        }
+    } catch (const std::exception &failure) {
+        error = true;
+        status = std::string("Could not load pool or recording: ") + failure.what();
+    }
+}
+
 void Model::reload() {
+    if (msis_station) return load_pool(config_path,msis_station);
     try {
         const auto candidate =
             config_path.empty() ? sonar::Config{} : sonar::read_config(config_path);
@@ -1297,12 +1347,39 @@ void Model::set_angle(unsigned angle, bool manual) {
     }
 }
 
+void Model::analyze_file(RecordingFit method) {
+    recording_estimate = analyze_recording(recording.frame,method,recording.msis);
+    recording_fit = method;
+    analyzed_revision = recording.frame.revision;
+}
+
+void Model::load_recording(const std::filesystem::path &file) {
+    std::ifstream input(file);
+    if (!input) throw std::runtime_error("Cannot open sonar recording");
+    recording.load(input,file.filename().string());
+    if (mission.active()) stop_mission();
+    set_route_playing(false);
+    analyze_file(RecordingFit::Direct);
+    raw_view = show_recording = true;
+    filtered_view = false;
+    profile_open = details_open = test_open = false;
+    front_only = !recording.msis;
+    hide_sonar = false;
+    compare_motion = config.settings.max_range_m == recording.range_m &&
+                     config.settings.range_samples == recording.samples;
+    set_estimated_pool(false);
+    status = "Recording analysis uses measured samples only. No simulated pose or pool dimensions.";
+}
+
 void Model::set_scan_playing(bool enabled) {
     if (mission.active()) return;
     if (!enabled && route_calibrating) {
         return;
     }
     if (enabled && !scan_playing) {
+        if (raw.snapshot) raw.clear(config.settings.range_samples,config.settings.max_range_m);
+        if (!raw.present.test(ping.angle_grad))
+            raw.receive(ping.angle_grad,sonar::simulate_ping(config,ping.angle_grad,1,++acquisition).profile,config.settings);
         scan_phase_grad = ping.angle_grad;
         if (wavefront_mode && !emission_started) {
             emitted_fronts.push_back({make_wavefront(config, ping.angle_grad, 8, 64),
@@ -1324,6 +1401,8 @@ void Model::advance_scan(double seconds) {
     }
     scan_speed_grad_s = std::clamp(scan_speed_grad_s, 2.0, 80.0);
     const double rate = head_rate_grad_s();
+    const auto start = static_cast<unsigned>(scan_phase_grad);
+    const auto steps = static_cast<unsigned>(std::min(400.,std::floor(scan_phase_grad-start+seconds*rate)));
     scan_phase_grad = std::fmod(scan_phase_grad + std::fmod(seconds, 400.0 / rate) * rate, 400.0);
     auto angle = static_cast<unsigned>(scan_phase_grad);
     if (route_calibrating) {
@@ -1336,6 +1415,19 @@ void Model::advance_scan(double seconds) {
         set_angle(angle, false);
         progress = saved_progress;
         playing = saved_playing;
+    }
+    // A graphical frame can span several pings. A background route snapshot
+    // alone never writes a row. Reuse static profiles only at the same pose.
+    for (unsigned i = 1; i <= steps; ++i) {
+        const auto h = (start+i)%400;
+        if (route_calibrating && (h+400-calibration_start_heading)%active_calibration_step) continue;
+        if (config.settings.receiver_sampling) {
+            auto fresh = sonar::simulate_ping(config,h,1,++acquisition);
+            raw.receive(h,fresh.profile,config.settings);
+            if (h == ping.angle_grad) ping = std::move(fresh);
+        } else if (h == ping.angle_grad && !ping.profile.empty()) raw.receive(h,ping.profile,config.settings);
+        else if (!sweep && !scan[h].empty()) raw.receive(h,scan[h],config.settings);
+        else raw.receive(h,sonar::simulate_ping(config,h).profile,config.settings);
     }
 }
 
@@ -2325,11 +2417,18 @@ sonar::Vec3 Model::pool_to_sonar(sonar::Vec3 position) const {
 
 void Model::align_with_sonar() {
     sonar_aligned = true;
-    projection = Projection::Top;
+    reset_camera();
     camera_dragging = false;
 }
 
 void Model::map_mission_edges() {
+    // Freeze a complete sweep at the accepted fix. Live transit samples
+    // belong to different poses and cannot be pasted into this map.
+    const auto revision = mapped_scan.revision;
+    mapped_scan = raw;
+    mapped_scan.revision = revision+1;
+    mapped_origin = mission.position;
+    mapped_yaw = config.pose.yaw_deg;
     // A display-only pass supplies both cues even when the operator chose
     // echo-only navigation. Never feed these extra detections into planning.
     std::vector<EstimatedObject> overlay;
@@ -2369,15 +2468,20 @@ void Model::sample_mission_pings(unsigned count) {
     // the partial sweep or from the preview ping during transit.
     const unsigned start = ping.angle_grad;
     sonar::Ping last;
+    const auto first_acquisition = acquisition + 1;
+    acquisition += count;
     trace_headings(count, scan_worker_count(), [&](std::size_t i) {
         const auto h = static_cast<unsigned>((start + i + 1) % scan.size());
-        auto measured = sonar::simulate_ping(config, h);
+        auto measured = sonar::simulate_ping(config, h, 1, first_acquisition+i);
         scan[h] = measured.profile;
         if (i + 1 == count) last = std::move(measured);
     });
-    for (unsigned i = 1; i <= count; ++i)
-        for (const auto &bin : scan[(start+i)%scan.size()])
+    for (unsigned i = 1; i <= count; ++i) {
+        const auto h = (start+i)%400;
+        raw.receive(h,scan[h],config.settings);
+        for (const auto &bin : scan[h])
             scan_reference = std::max(scan_reference, bin.combined_intensity());
+    }
     ping = std::move(last);
     selected = ping.echoes.size();
     select_range(0);
@@ -2409,6 +2513,11 @@ void Model::age_fronts(double seconds) {
 void Model::tick(double seconds) {
     if (!std::isfinite(seconds) || seconds < 0) {
         throw std::invalid_argument("playback step must be finite and nonnegative");
+    }
+    if (recording_visible()) {
+        recording.advance(seconds);
+        if (!recording.playing && analyzed_revision != recording.frame.revision)
+            analyze_file(recording_fit);
     }
     if (mission.active()) {
         if (!mission.paused) advance_mission(seconds);

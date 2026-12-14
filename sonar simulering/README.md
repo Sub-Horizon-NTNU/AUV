@@ -1,5 +1,11 @@
 # Ping360 numerical sonar simulation
 
+**[Compare a real Ping360 scan with the simulator](docs/aberdeen.md)** covers the
+Aberdeen and Confined-MSIS presets, [detection results](docs/recording-results.csv)
+and measured differences. Open **Settings → Pool → Pools...** to load a scene
+and its local recording. **Raw** and **Filtered** use the same acquired samples.
+**Model** shows simulated channels and can rescale a full snapshot.
+
 **[Sonar autonomy](docs/autonomy.md)** explains how the AUV estimates its
 position, plans a route, searches each station and measures its errors.
 
@@ -34,7 +40,7 @@ motion off. Use **Advance time 10 s** under **Current** to compare snapshots at
 the same sonar pose. Route playback advances moving objects automatically
 except during **Object orbit**, which freezes the scene. Cycle the route
 pattern to **Object orbit**, select the target with the object button and
-choose **Play route** to see target errors.
+choose **Route → Play route** to see target errors.
 
 Use **Layout** (`varied_obstacles`) to switch between fixed boxes (0),
 classic mix (1), mixed materials (2) and irregular mix (3). The mixed layouts include spheres,
@@ -135,7 +141,7 @@ Compare the selected ping's paths with a cached 400-angle simulated sonar image:
 | Control | Action |
 | --- | --- |
 | `3D`, `Top`, `Side`; drag in 3D; mouse wheel; `Reset` | Change projection, orbit with either mouse button, zoom or reset the camera. |
-| `Align sonar` / `Pool frame` | Show receiver-centred sonar-local Top (+X up, +Y left), or restore pool-frame Top. |
+| `Align sonar` / `Pool frame` | Follow sensor orientation in Top, Side, 3D or Autonomy, or restore pool axes |
 | Left/Right arrows or angle slider | Change sonar head angle. |
 | Up/Down arrows or echo `<` / `>` | Select another model echo. |
 | Space or `Pause` / `Play`; `Replay`; progress slider | Pause, replay or scrub the selected sound path. |
@@ -146,7 +152,7 @@ Compare the selected ping's paths with a cached 400-angle simulated sonar image:
 | `Move sonar` | Enter pool-frame Top; drag TX/RX to preview a new XY position and release to recalculate the stationary scan. |
 | `Scattering >` | Edit legacy/roughness model, RMS roughness, Water scatter and point-scatterer stress test; apply the draft together. |
 | Draft `−` / `+`, then `Apply draft` | Change pool dimensions, sonar position, receive range or maximum outward contacts together. Invalid drafts retain the last valid simulation and show an error. |
-| `Reload config`; Escape | Reload the supplied file (or API defaults without one); Escape cancels movement/closes overlays before exiting the window. |
+| `Reload`; Escape | Reload the supplied file (or API defaults without one); Escape cancels movement/closes overlays before exiting the window. |
 
 Choose **Settings → Saved → Save current setup** to keep the applied scene,
 receiver, object filter, route and display settings. Apply draft edits before
@@ -161,9 +167,9 @@ Orientation and other settings remain configurable through the config file.
 The inspector shows total path, displayed range (`path / 2`), physical return
 time in milliseconds and contact information.
 
-`Align sonar` applies the inverse full sonar pose so geometry matches the sonar image. TX/RX stays fixed on screen, and the scale is based on the projected pool span and receiver range. Selecting 3D or Side exits alignment. 3D remains a free pool-frame camera with posed sonar axes, not an aligned 3D view. Axis colours are X red, Y green and Z blue. Sparse wavefront arrows show actual propagation direction: cyan before reflection, amber afterward, with only the wall-normal component reversed. Arrow length is a display glyph, not energy, pressure, a front normal or wake. `--align-sonar` selects the aligned startup view for QA.
+`Align sonar` preserves the view. Top projects the receiver frame with +X up and +Y left. Side uses local forward and height. Autonomy follows yaw. In 3D the orbit follows yaw until you select Pool frame. Axis colours are X red, Y green and Z blue. Sparse wavefront arrows show actual propagation direction: cyan before reflection, amber afterward, with only the wall-normal component reversed. Arrow length is a display glyph, not energy, pressure, a front normal or wake.
 
-Cyan and amber mark outward and return route segments; profile channels distinguish direct/multipath surface and green volume contributions. Purple is the **apparent straight-line location**, not a real object, and may lie outside the view. Playback loops by default. Auto view uses `2*max_range_m/c` for all returns, the selected route time for selected-only mode, or `max_range_m/c` for wavefronts; the outward/total-length split follows each actual route. Image and profile share the maximum **combined** bin over all 400 angles. Each new pose/configuration gets its own scan peak, so brightness across positions is not an absolute energy comparison. Gain/span change only display scaling, not physics. The image is simulated, not measured sonar data; display filtering reuses scan data.
+Cyan and amber mark outward and return route segments; profile channels distinguish direct/multipath surface and green volume contributions. Purple is the **apparent straight-line location**, not a real object, and may lie outside the view. Playback loops by default. Auto view uses `2*max_range_m/c` for all returns, the selected route time for selected-only mode, or `max_range_m/c` for wavefronts; the outward/total-length split follows each actual route. Model and profile share the maximum **combined** bin over all 400 angles. Each new pose/configuration gets its own scan peak, so brightness across positions is not an absolute energy comparison. Gain/span change only display scaling, not physics. The Model image uses simulated profiles.
 
 Moving TX/RX previews a position and performs one fresh 400-angle stationary scan on release. XY is clamped inside the effective-aperture margin; height, orientation, channel and head angle remain unchanged, and the draft position is synchronized. Escape or opening overlays cancels the preview. Change height in Settings. This is a sequence of stationary poses, not vehicle motion or a localization-accuracy test.
 
@@ -184,7 +190,7 @@ The readout excludes travel loss and receiver capture. Diffuse dots use a
 with the 60 dB specular mesh. These overlays do not feed the estimator.
 The model omits phase interference, diffraction and recursive diffuse branches.
 
-The default view keeps the two large comparison panels; open `Profile`, `Details` or `Settings` as needed. The header's `Display` drawer opens over the left scene, keeping the sonar image visible, and contains Gain/Span, Noise filter, All returns and Particle markers. The lower panel has tabs for Play, Playback settings and Coords. `Help` (H) explains beam/range conventions and direct versus multipath examples. `Display` → `Particle markers` hides only background cloud markers in all geometry views; it leaves particle physics, sonar image and selected particle returns intact. `Play 360 scan` rotates the stationary head independently at an illustrative default 40 grad/s (10 seconds/revolution), adjustable with speed buttons. Manual angle/image selection pauses scanning. Pulse playback loops independently by default; pausing it freezes displayed fronts while heading rotation remains separately controlled. These are display clocks, not Ping360 hardware timing.
+The default view keeps the two large comparison panels; open `Profile`, `Details` or `Settings` as needed. The header's `Display` drawer opens over the left scene, keeping the sonar image visible, and contains Gain/Span, Noise filter, All returns and Particle markers. The lower panel has tabs for Play, Route and Coords. `Help` (H) explains beam/range conventions and direct versus multipath examples. `Display` → `Particle markers` hides only background cloud markers in all geometry views; it leaves particle physics, sonar image and selected particle returns intact. `Play 360 scan` rotates the stationary head independently at an illustrative default 40 grad/s (10 seconds/revolution), adjustable with speed buttons. Manual angle/image selection pauses scanning. Pulse playback loops independently by default; pausing it freezes displayed fronts while heading rotation remains separately controlled. These are display clocks, not Ping360 hardware timing.
 
 `SONAR_BUILD_VIEWER` defaults to `OFF`, keeping ordinary CLI builds free of raylib downloads and C-compiler requirements. The helper's `View` action turns it on; other build actions, including `Test`, turn it off and run the three CLI/core tests. To build and test the viewer manually, use the tool environment from the CLion/manual section and run these commands **inside this folder**:
 
@@ -197,18 +203,18 @@ ctest --test-dir build-vscode --output-on-failure
 
 With the viewer enabled, CTest runs seven entries, including viewer-state and geometric-front tests. For optional rendering QA, `sonar_viewer --smoke-test` renders eight frames then exits; `--wavefront` and `--scattering` select startup modes. Add `--screenshot` with an absolute PNG path to capture that run; normal use needs none of these switches.
 
-`Playback settings` offers Loop (default on), a 1–30 s display cycle, Auto or 1–100 ms physical view window, and optional relative-energy fading. View duration never changes receiver range. TX width is a 1–1000 µs draft value requiring Apply; unlike display speed, it changes the simulated pulse. Fading is an illustrative transport proxy, not a pressure solution. During a 360 scan, up to 32 immutable emission snapshots retain their launch heading/geometry and age independently at an illustrative rate (at most four emissions per display second), rather than bending old fronts with the rotating head.
+`Pulse` offers Loop (default on), a 1–30 s display cycle, Auto or 1–100 ms physical view window, and optional relative-energy fading. View duration never changes receiver range. TX width is a 1–1000 µs draft value requiring Apply; unlike display speed, it changes the simulated pulse. Fading is an illustrative transport proxy, not a pressure solution. During a 360 scan, up to 32 immutable emission snapshots retain their launch heading/geometry and age independently at an illustrative rate (at most four emissions per display second), rather than bending old fronts with the rotating head.
 
-`Raw returns` / `Estimated pool` compare the combined signal with a first-pass rectangular, level-scan prior. The viewer supplies combined profiles, acquisition widths and known pool length and width. The fit checks opposing wall spacing against those dimensions. Timed sweeps also supply simulated relative poses. The fit has no echo labels or ray paths. Estimated display retains supported measured bins and draws white candidate wall sections with the same gain/span; it may return partial walls or fall back to raw data. Long pulses, missing returns, tilt and coherent rectangular ghosts can mislead it. The former three-section result belongs to revision 0404a97. Current Balanced filtering returned four centred offsets near 4.97/4.97/2.47/2.47 m versus 5/5/2.5/2.5 m truth; at XY=(2,1.5), offsets were near 7.97/1.97/3.46/1.47 m. Strict omitted the weak far wall in that example. These are fixture results, not general accuracy. This is not validated localization or a general multipath classifier.
+`Model` / `Estimate` compare the combined signal with a first-pass rectangular, level-scan prior. The viewer supplies combined profiles, acquisition widths and known pool length and width. The fit checks opposing wall spacing against those dimensions. Timed sweeps also supply simulated relative poses. The fit has no echo labels or ray paths. Estimated display retains supported measured bins and draws white candidate wall sections with the same gain/span; it may return partial walls or fall back to raw data. Long pulses, missing returns, tilt and coherent rectangular ghosts can mislead it. The former three-section result belongs to revision 0404a97. Current Balanced filtering returned four centred offsets near 4.97/4.97/2.47/2.47 m versus 5/5/2.5/2.5 m truth; at XY=(2,1.5), offsets were near 7.97/1.97/3.46/1.47 m. Strict omitted the weak far wall in that example. These are fixture results, not general accuracy. This is not validated localization or a general multipath classifier.
 
 Estimated-pool `Relaxed`, `Balanced` (default) and `Strict` change evidence thresholds and mask width on cached scans, leaving acquisition and gain unchanged. Candidate ranking tolerates small gaps/disjoint support runs; it still retains substantial multipath at the same range and is not equivalent to multipath classification. `Coords` compares TX displacement from the pool centre in inferred wall-aligned axes chosen closest to local XY. Opposing wall pairs are required; unavailable axes show `?`. Truth is projected separately for comparison. This is not an absolute room position or persistent map.
 
 `Play route` requests stationary 400-angle snapshots at 120 fixed-depth waypoints. Select **Ellipse**, **Figure eight**, **Wall pass** or **Zigzag** with the route selector before or during playback. The route requests a waypoint every 0.2 s and skips poses that intersect a box or bring the aperture too close. A CPU worker computes one snapshot at a time. If it falls behind, the next request uses the latest waypoint. Pause and manual Move discard pending results. The route demonstrates successive poses; each snapshot describes one fixed pose. Merge `cf95e33` passed 7/7 CTest in the optimized Windows `build-vscode` build and rendered a 1000×700 route smoke test. The fixture offsets above apply only to their recorded revision and simulated scenes.
 
-In **Play**, switch **Scripted route** to **Steer by estimate** to follow the
+In **Route**, switch **Scripted route** to **Steer by estimate** to follow the
 waypoints using two-axis sonar fixes. After the first fix, commanded movement
 supplies dead reckoning during missing or rejected fixes. The mode uses a fixed
-known heading. **Playback settings → Motion bias** applies a 3% distance bias
+known heading. **Route → Motion bias** applies a 3% distance bias
 and a 2° direction offset to simulated movement only. Dashed, cyan and amber
 paths show the planned route, simulated movement and navigation estimate.
 Route error is measured once the initial approach ends. Live-test CSV rows
@@ -218,7 +224,7 @@ pool frame stay the same, it can reuse the previous navigation position until
 another fix arrives. If a box blocks a command, the simulator tries shorter
 or sideways moves and pauses if none are clear.
 
-In **Playback settings**, the scan button switches from a simultaneous
+In **Route**, the scan button switches from a simultaneous
 snapshot to **By angle** at 25, 50, 75 or 100% of a revolution. The timed model
 uses contiguous headings ending at the current head angle. It assigns each
 ping a pose from a nominal motion of 0.20 m/s and 0.5°/s yaw during the
@@ -228,7 +234,7 @@ pose offsets. The head and ping timestamps share a range-dependent cadence
 interpolated from Blue Robotics' Ethernet timings. At 50 m the nominal full
 revolution is 33 s. Scan CPU time is a separate measurement.
 
-Choose **Compare motion** after a **By angle** capture to show the same pings
+Choose **Compare** after a **By angle** capture to show the same pings
 side by side. The raw view uses each ping's measured bearing and range. The
 corrected view projects all returns into the last ping's frame, using the
 same range, gain and span. Neither comparison image uses the wall mask.
@@ -237,13 +243,13 @@ Starting a timed route first holds the sonar still for a full calibration
 sweep. Movement begins after a valid two-axis fix. Subsequent timed windows
 use the selected coverage. When estimated steering gets one supported axis,
 it can correct that axis while propagating the other from commanded motion.
-**Playback settings → Calibration** selects 400, 200 or 100 pings over the
+**Route → Calibration** selects 400, 200 or 100 pings over the
 same full revolution. The heading steps are 0.9°, 1.8° and 3.6°. If a coarse
 sweep lacks a reliable two-axis fix, calibration retries with 400 pings.
 At a 50 m receive range, the model budgets about 33, 16.5 and 8.3 seconds,
 respectively. Those times assume the same per-ping interval at each step size.
 Real head travel and link overhead can change the scan time.
-Use **Play → Sim speed** to cycle through 1×, 2×, 4×, 8× and 16×. Calibration,
+Use **Scan → Sim speed** to cycle through 1×, 2×, 4×, 8× and 16×. Calibration,
 head rotation and route playback all use this multiplier. A 33-second
 simulated calibration takes about two seconds at 16×, plus computation time.
 
@@ -271,7 +277,7 @@ footprint and reports its source bearing, range bin centre and signal level
 relative to the current scan peak. A display value of 255 can mean clipping.
 It is separate from the experimental receiver byte.
 
-**Compare motion → History** keeps up to eight previous updates of missing
+**Compare → History** keeps up to eight previous updates of missing
 bearings in the corrected panel. Old samples fade using their age in scans.
 Reprojection uses simulated movement. Disable History for a comparison of
 the current sector alone. See [sector history](docs/simulator-system.md#sector-history).
@@ -289,8 +295,8 @@ list remains available even for arrivals below threshold. Set the span to
 zero to bypass quantization (default). The trial also enables beam taper.
 The floor, span and transfer curve are assumptions pending hardware data.
 
-**Display → Noise filter** changes only **Raw returns → All** and both
-**Compare motion** images. Switch between **Off** (default), **Light** and
+**Display → Noise filter** changes only **Model → All** and both
+motion **Compare** images. Switch between **Off** (default), **Light** and
 **Strong** on a frozen scan. For each ping the renderer subtracts 1.5 or 3
 times the lower quartile of positive combined intensities outside the blind
 zone, before gain, inversion or reprojection. It skips sparse pings with
@@ -300,12 +306,12 @@ original measurements. Launch with `--denoise` to preview Strong.
 
 Use **Shaped pulse** to add a causal 60 µs envelope response. It spreads
 the same mixed signal over later range samples and correlates adjacent noise
-samples when noise is enabled. Use **Raw returns → All** and **Profile** to
+samples when noise is enabled. Use **Model → All** and **Profile** to
 inspect it. `receiver_pulse_shaping=1` enables it in a configuration file.
 The response is illustrative and has no measured Ping360 calibration.
 Speckle varies the strength of existing direct and multipath surface echoes,
 with short correlation across neighboring headings and range bins. Additive
-receiver noise raises the floor in **Raw returns → All**, including bins without
+receiver noise raises the floor in **Model → All**, including bins without
 a geometric echo. The profile draws that noise separately in purple. Both
 effects are off by default. Change **Next seed** and apply to sample another
 repeatable realization. Changing pose or scene time can also change the realization.

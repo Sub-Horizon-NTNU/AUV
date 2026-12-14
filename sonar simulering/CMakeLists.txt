@@ -31,6 +31,10 @@ if(SONAR_BUILD_BENCHMARK)
     target_include_directories(sonar_timing PRIVATE visualization)
     target_link_libraries(sonar_timing PRIVATE sonar_io sonar_inference Threads::Threads)
     list(APPEND sonar_targets sonar_timing)
+    add_executable(sonar_recordings tests/recording_benchmark.cpp visualization/raw_scan.cpp)
+    target_include_directories(sonar_recordings PRIVATE visualization)
+    target_link_libraries(sonar_recordings PRIVATE sonar_io sonar_inference)
+    list(APPEND sonar_targets sonar_recordings)
 endif()
 if(SONAR_BUILD_VIEWER)
     enable_language(C)
@@ -41,7 +45,7 @@ if(SONAR_BUILD_VIEWER)
         GIT_REPOSITORY https://github.com/raysan5/raylib.git
         GIT_TAG 02566453880e06bec97f5b8160fa6fe1e98397ca) # Official 6.2 release.
     FetchContent_MakeAvailable(raylib)
-    add_executable(sonar_viewer visualization/main.cpp visualization/model.cpp visualization/view.cpp visualization/mission_control.cpp
+    add_executable(sonar_viewer visualization/main.cpp visualization/model.cpp visualization/view.cpp visualization/mission_control.cpp visualization/raw_scan.cpp
         visualization/wavefront.cpp)
     target_link_libraries(sonar_viewer PRIVATE sonar_io sonar_inference raylib Threads::Threads)
     if(WIN32)
@@ -63,7 +67,7 @@ if(BUILD_TESTING)
     add_test(NAME sonar_cli_invalid_angle COMMAND sonar_sim --angle-grad 400)
     set_tests_properties(sonar_cli_invalid_angle PROPERTIES WILL_FAIL TRUE)
     if(SONAR_BUILD_VIEWER)
-        add_executable(sonar_viewer_tests visualization/test_model.cpp visualization/model.cpp visualization/mission_control.cpp
+        add_executable(sonar_viewer_tests visualization/test_model.cpp visualization/model.cpp visualization/mission_control.cpp visualization/raw_scan.cpp
             visualization/wavefront.cpp)
         target_link_libraries(sonar_viewer_tests PRIVATE sonar_io sonar_inference Threads::Threads)
         list(APPEND sonar_targets sonar_viewer_tests)

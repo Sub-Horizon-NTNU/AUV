@@ -494,6 +494,17 @@ void uniform_water_backscatter() {
     check(std::none_of(strong.echoes.begin(), strong.echoes.end(),
                        [](const auto &echo) { return echo.kind == sonar::EchoKind::Volume; }),
           "continuous water return does not fabricate point echoes");
+    config.settings.receiver_sampling = 1;
+    config.settings.speckle_strength = 0.5;
+    config.settings.receiver_noise_mean = 1e-15;
+    const auto sample = [&](unsigned sequence) {
+        const auto ping = sonar::simulate_ping(config, 0, 1., sequence);
+        return ping.profile[ping.profile.size()/4];
+    };
+    const auto first = sample(1), repeat = sample(1), second = sample(2);
+    check(first.volume_intensity == repeat.volume_intensity && first.receiver_noise == repeat.receiver_noise &&
+          first.volume_intensity != second.volume_intensity && first.receiver_noise != second.receiver_noise,
+          "water and receiver realizations repeat by acquisition and change on the next ping");
 }
 
 void obstacle_echo_and_shadow() {

@@ -2,6 +2,7 @@
 
 #include "inference.hpp"
 #include "mission.hpp"
+#include "raw_scan.hpp"
 #include "sonar/simulator.hpp"
 #include "wavefront.hpp"
 
@@ -26,8 +27,8 @@ enum class Palette { Classic, Monochrome, Grayscale };
 double display_noise_cutoff(const std::vector<sonar::RangeBin> &profile, NoiseFilter filter);
 std::vector<double> near_background(const ScanProfiles &profiles, bool mute_hull);
 enum class RoutePattern { Ellipse, FigureEight, WallPass, Zigzag, ObjectOrbit };
-enum class SettingsTab { Pool, Scattering, Current, Receiver, ObjectFilter, Saved, Vehicle };
-enum class TransportTab { Play, Settings, Coords, Mission };
+enum class SettingsTab { Pool, Scattering, Current, Receiver, ObjectFilter, Saved, Vehicle, Presets };
+enum class TransportTab { Play, Settings, Coords, Mission, Route };
 enum class RouteControl { Scripted, Estimated };
 std::filesystem::path setup_directory();
 
@@ -167,6 +168,22 @@ struct Model {
     sonar::Config draft;
     sonar::Ping ping;
     std::array<std::vector<sonar::RangeBin>, 400> scan;
+    RawScan raw;
+    std::uint64_t acquisition{};
+    PoolRecording recording;
+    PoolEstimate recording_estimate;
+    RecordingFit recording_fit{RecordingFit::Direct};
+    bool show_recorded_walls{true}, show_recorded_objects{true};
+    bool compare_overlay{};
+    bool recording_visible() const {
+        return !hide_sonar && raw_view && (show_recording || comparing_recording()) && !recording.data.empty();
+    }
+    unsigned analyzed_revision{};
+    void analyze_file(RecordingFit method);
+    bool raw_view{}, filtered_view{}, show_recording{}, front_only{};
+    unsigned suppression{1};
+    bool comparing_recording() const { return compare_motion && raw_view && !recording.data.empty(); }
+    void load_recording(const std::filesystem::path &file);
     // Display only. One original profile per missing heading, in the latest frame.
     std::vector<PastPing> history;
     bool show_history{true};
@@ -250,15 +267,24 @@ struct Model {
     double gain_db{};
     double dynamic_range_db{80};
     SettingsTab settings_tab{SettingsTab::Pool};
+    unsigned aberdeen_case{1};
+    float active_slider{-1};
+    char msis_station{};
+    void load_pool(const std::filesystem::path &path, char station = 0,
+                   const std::filesystem::path &recording_path = {});
     bool wavefront_mode{};
     bool show_diffuse{true};
     bool full_diffuse{};
     bool show_autonomy{};
     bool show_outlines{true};
+    bool map_sonar{}, map_truth{};
+    RawScan mapped_scan;
+    PointXY mapped_origin{};
+    double mapped_yaw{};
     bool hide_sonar{};
     bool autonomy_visible() const {
         return show_autonomy && sonar::is_robosub(config.varied_obstacles) &&
-               projection == Projection::Top && !move_sonar_mode && !sonar_aligned;
+               projection == Projection::Top && !move_sonar_mode;
     }
     bool all_returns{true};
     bool move_sonar_mode{};
