@@ -110,6 +110,7 @@ auto count_fields(Scene &config) {
         {"beam_taper", &config.settings.beam_taper},
         {"moving_obstacle_count", &config.moving_obstacle_count},
         {"obstacle_seed", &config.obstacle_seed},
+        {"course_seed", &config.course_seed},
         {"horizontal_rays", &config.settings.horizontal_rays},
         {"vertical_rays", &config.settings.vertical_rays},
         {"max_outward_hits", &config.settings.max_outward_hits},

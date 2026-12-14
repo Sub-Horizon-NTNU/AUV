@@ -17,6 +17,8 @@ struct SonarTexture {
     int palette_location{-1};
     unsigned revision{};
     unsigned estimate_revision{};
+    unsigned mission_headings{};
+    double scan_reference{};
     Channel channel{Channel::Combined};
     SonarImageMode mode{SonarImageMode::Display};
     bool estimated_pool{};

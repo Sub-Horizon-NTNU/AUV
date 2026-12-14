@@ -257,25 +257,77 @@ Vec3 rotate_obstacle_offset(const ObstacleBox &box, Vec3 v) {
             box.yaw_sin * v.x + box.yaw_cos * v.y, v.z};
 }
 
+constexpr unsigned group_size = 8;
+
+ObstacleQuery::ObstacleQuery(const std::vector<ObstacleBox> &scene, bool index) : scene_(scene) {
+    if (!index || scene.size() < 32) return;
+    groups_.reserve((scene.size() + group_size - 1) / group_size);
+    for (unsigned i = 0; i < scene.size(); ++i) {
+        const auto &box = scene[i];
+        auto lo = box.min_m, hi = box.max_m;
+        if (box.yaw_sin != 0 || box.yaw_cos != 1) {
+            const auto center = (lo + hi) * 0.5;
+            const auto half = hi - center;
+            const double r = half.x + half.y;
+            lo = {center.x - r, center.y - r, lo.z};
+            hi = {center.x + r, center.y + r, hi.z};
+        }
+        if (i % group_size == 0) groups_.push_back({lo, hi});
+        auto &g = groups_.back();
+        g.lo = {std::min(g.lo.x, lo.x), std::min(g.lo.y, lo.y), std::min(g.lo.z, lo.z)};
+        g.hi = {std::max(g.hi.x, hi.x), std::max(g.hi.y, hi.y), std::max(g.hi.z, hi.z)};
+    }
+}
+
+template<class Visitor>
+bool ObstacleQuery::visit(Vec3 start, Vec3 end, Visitor visit_candidate) const {
+    const SegmentBounds bounds(start, end);
+    const auto visit_group = [&](unsigned first, std::size_t last) {
+        for (unsigned i = first; i < last; ++i)
+            if (bounds.overlaps(scene_[i]) && visit_candidate(i)) return true;
+        return false;
+    };
+    if (groups_.empty()) return visit_group(0, size());
+    unsigned first = 0;
+    for (const auto &g : groups_) {
+        constexpr double pad = 1e-9;
+        if (bounds.lo.x <= g.hi.x + pad && bounds.hi.x >= g.lo.x - pad &&
+            bounds.lo.y <= g.hi.y + pad && bounds.hi.y >= g.lo.y - pad &&
+            bounds.lo.z <= g.hi.z + pad && bounds.hi.z >= g.lo.z - pad &&
+            visit_group(first, std::min<std::size_t>(first + group_size, size()))) return true;
+        first += group_size;
+    }
+    return false;
+}
+
 RayContact next_contact(Vec3 origin, Vec3 direction, const Pool &pool,
                         const std::vector<ObstacleBox> &boxes) {
+    return next_contact(origin, direction, pool, ObstacleQuery(boxes, false));
+}
+
+RayContact next_contact(Vec3 origin, Vec3 direction, const Pool &pool, const ObstacleQuery &boxes) {
     auto nearest = pool_hit(origin, direction, pool);
-    if (!boxes.empty()) {
-        const SegmentBounds bounds(origin, nearest.position_m);
-        for (unsigned index = 0; index < boxes.size(); ++index) {
-            if (!bounds.overlaps(boxes[index])) {
-                continue;
-            }
-            const auto hit = obstacle_hit(origin, direction, boxes[index], index + 1);
-            if (hit.distance_m < nearest.distance_m) {
-                nearest = hit;
-            }
-        }
-    }
+    boxes.visit(origin, nearest.position_m, [&](unsigned index) {
+        const auto hit = obstacle_hit(origin, direction, boxes[index], index + 1);
+        if (hit.distance_m < nearest.distance_m) nearest = hit;
+        return false;
+    });
     return nearest;
 }
 
+std::vector<ObstacleBox> obstacles_in_bounds(const std::vector<ObstacleBox> &boxes, Vec3 lo, Vec3 hi) {
+    const SegmentBounds bounds(lo, hi);
+    std::vector<ObstacleBox> candidates;
+    for (const auto &box : boxes)
+        if (bounds.overlaps(box)) candidates.push_back(box);
+    return candidates;
+}
+
 bool obstacle_blocks_segment(const std::vector<ObstacleBox> &boxes, Vec3 start, Vec3 end) {
+    return obstacle_blocks_segment(ObstacleQuery(boxes, false), start, end);
+}
+
+bool obstacle_blocks_segment(const ObstacleQuery &boxes, Vec3 start, Vec3 end) {
     if (boxes.empty()) {
         return false;
     }
@@ -285,14 +337,9 @@ bool obstacle_blocks_segment(const std::vector<ObstacleBox> &boxes, Vec3 start, 
         return false;
     }
     const auto direction = delta * (1 / distance);
-    const SegmentBounds bounds(start, end);
-    for (unsigned index = 0; index < boxes.size(); ++index) {
-        if (bounds.overlaps(boxes[index]) &&
-            obstacle_hit(start, direction, boxes[index], index + 1).distance_m < distance - 1e-9) {
-            return true;
-        }
-    }
-    return false;
+    return boxes.visit(start, end, [&](unsigned index) {
+        return obstacle_hit(start, direction, boxes[index], index + 1).distance_m < distance - 1e-9;
+    });
 }
 
 double beam_extent_scale(const Settings &settings) {
@@ -376,7 +423,7 @@ void accumulate_profile(const Config &config, const Echo &echo, std::vector<Rang
     }
 }
 
-void trace_ray(const Config &config, const std::vector<ObstacleBox> &boxes,
+void trace_ray(const Config &config, const ObstacleQuery &boxes,
                Vec3 direction, unsigned ray_id, double azimuth_deg,
                double elevation_deg, double ray_weight, Ping &ping) {
     std::vector<PathVertex> outward_path{{config.pose.position_m, 0}};
@@ -528,11 +575,18 @@ void receive_path(const Config &config, Ping &ping, std::vector<PathVertex> path
 
 // A flat wall's monostatic specular path is normal to the wall. Evaluate it
 // independently of the angular grid used for diffuse and higher-order returns.
-void receive_single_wall_specular(const Config &config, const std::vector<ObstacleBox> &boxes, Ping &ping) {
+void receive_single_wall_specular(const Config &config, const ObstacleQuery &boxes, Ping &ping) {
     const auto receiver = config.pose.position_m;
     const double fan_solid_angle = beam_solid_angle(config.settings);
     const auto first_ray_id = config.settings.horizontal_rays * config.settings.vertical_rays;
+    // The rectangular beam fits inside this cone. Reject off-axis normals
+    // before evaluating the exact local angles for hundreds of course parts.
+    const double bearing = ping.angle_grad * 0.9 * degrees_to_radians;
+    const auto axis = rotate({std::cos(bearing), std::sin(bearing), 0}, config.pose);
+    const double cone = std::cos(horizontal_beam_width_deg * degrees_to_radians) *
+                        std::cos(vertical_beam_width_deg * degrees_to_radians) - 1e-10;
     const auto receive = [&](Vec3 direction, unsigned ray_id, unsigned curved_id) {
+        if (dot(axis, direction) < cone) return;
         const double gain = receiver_gain(direction, config, ping.angle_grad);
         if (gain == 0) {
             return;
@@ -650,7 +704,7 @@ struct EdgeReturn {
     double transmission{};
 };
 
-EdgeReturn edge_return(const Config &config, const std::vector<ObstacleBox> &boxes,
+EdgeReturn edge_return(const Config &config, const ObstacleQuery &boxes,
                        Vec3 source, Vec3 normal, unsigned heading) {
     EdgeReturn best;
     const auto rx = config.pose.position_m;
@@ -698,7 +752,7 @@ EdgeReturn edge_return(const Config &config, const std::vector<ObstacleBox> &box
 // Local planar water layer parallel to the tangent at a sampled object patch.
 // Hold the reflecting patch and sonar fixed. Solve sin(theta_in)/c_in =
 // sin(theta_out)/c_out for the crossing point by monotonic bisection.
-void refracted_patch(const Config &config, const std::vector<ObstacleBox> &boxes,
+void refracted_patch(const Config &config, const ObstacleQuery &boxes,
                      const Hit &hit, Vec3 normal, unsigned ray_id, double weight, Ping &ping) {
     const auto &s = config.settings;
     const auto rx = config.pose.position_m;
@@ -737,7 +791,7 @@ void refracted_patch(const Config &config, const std::vector<ObstacleBox> &boxes
         ReturnKind::Refracted, ratio);
 }
 
-void diffuse_connections(const Config &config, const std::vector<ObstacleBox> &boxes,
+void diffuse_connections(const Config &config, const ObstacleQuery &boxes,
                          unsigned angle_grad, const Hit &hit, Vec3 incoming,
                          const std::vector<PathVertex> &prefix, unsigned ray_id, double azimuth_deg,
                          double elevation_deg, double outbound_m, double survival,
@@ -821,7 +875,7 @@ void diffuse_connections(const Config &config, const std::vector<ObstacleBox> &b
     }
 }
 
-void trace_receiver_ray(const Config &config, const std::vector<ObstacleBox> &boxes,
+void trace_receiver_ray(const Config &config, const ObstacleQuery &boxes,
                         Vec3 direction, unsigned ray_id, double azimuth_deg,
                         double elevation_deg, double ray_weight, Ping &ping) {
     std::vector<PathVertex> path{{config.pose.position_m, 0}};
@@ -882,7 +936,7 @@ void trace_receiver_ray(const Config &config, const std::vector<ObstacleBox> &bo
     }
 }
 
-void scatter_volume(const Config &config, const std::vector<ObstacleBox> &boxes,
+void scatter_volume(const Config &config, const ObstacleQuery &boxes,
                     unsigned angle_grad, Ping &ping) {
     if (config.settings.volume_scatterers == 0 || config.settings.volume_strength == 0.0) {
         return;
@@ -1155,7 +1209,7 @@ const char *return_kind_name(ReturnKind kind) {
 
 std::vector<ObstacleBox> obstacle_boxes(const Config &config) {
     if (is_robosub(config.varied_obstacles)) {
-        return robosub_course(config.varied_obstacles).solids;
+        return robosub_course(config.varied_obstacles, config.course_seed).solids;
     }
     // The original six layouts are fixed for reproducible benchmark controls.
     static const std::array<ObstacleBox, max_obstacles> layout{{
@@ -1434,6 +1488,7 @@ void validate(const Config &config) {
     require_count(config.pool_fixture, 0, 2, "pool_fixture");
     require_range(config.fixture_reflection, 0, 1, "fixture_reflection");
     require_count(config.settings.beam_taper, 0, 1, "beam_taper");
+    require_count(config.course_seed, 0, course_variants, "course_seed");
     require_count(config.auv_body, 0, 3, "auv_body");
     require_range(config.mount_height_m, 0.06, 0.5, "mount_height_m");
     require_range(config.settings.layer_speed_delta_m_s, -60, 60, "layer_speed_delta_m_s");
@@ -1493,7 +1548,8 @@ Ping simulate_ping(const Config &config, unsigned angle_grad, double signal_rati
     validate(config);
     require_range(signal_ratio, 0, 1, "signal_ratio");
     require_count(angle_grad, 0, 399, "angle_grad");
-    const auto boxes = scene_boxes(config);
+    const auto scene = scene_boxes(config);
+    const ObstacleQuery boxes(scene);
     Ping ping;
     ping.angle_grad = angle_grad;
     ping.profile.resize(config.settings.range_samples);

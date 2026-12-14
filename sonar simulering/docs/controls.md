@@ -108,6 +108,11 @@ Record both seeds, pose, water time, layout, pulse width, filter strength and mo
 
 ## Display
 
+### Viewport
+Hide sonar gives the world view the full width. Acquisition, localization and mission decisions continue. Show sonar restores the image. Compare motion needs both panels.
+
+Autonomy opens Mission and switches the RoboSub top view to the planner map. Choose a course in Mission if needed. Click Autonomy again to return to the simulated scene.
+
 ### Colour and inspection
 Click the palette to cycle Ping360 Classic, Monochrome and Grayscale. The legend maps displayed levels from 0 to 255. Hover over the image for the contributing ping, range and signal in dB relative to the scan peak. Gain, clipping and filtering can change the colour without changing that signal. Age marks historical samples.
 
@@ -133,7 +138,7 @@ Cyan travels out and amber travels back. Purple shows where the receiver plots t
 By angle uses the selected ping's pose for the hull and ray paths. During rotation, Live ping previews the current heading independently of the last completed sector. This preview leaves recorded scans and estimates unchanged. Top and Side keep the pool scale fixed, so apparent echoes beyond the pool can fall outside the view.
 
 ### Wavefront
-A sampled front shows where emitted sound could travel. Cyan is incident and amber has reflected. Arrows indicate local direction. Green diffuse samples illustrate scattering. Hide diffuse samples removes the overlay. This view does not solve pressure or show every receiver connection.
+A sampled front shows where emitted sound could travel. Cyan is incident and amber has reflected. Arrows indicate local direction. Green dots illustrate scattering. Diffuse cycles through Auto, Off and Full. Auto shows 8 of 64 directions per contact when more than three pulses overlap. Full shows all sampled directions that have not hit another surface. These choices only change the drawing.
 
 ### Camera
 Drag in 3D to orbit and use the wheel to zoom. Reset restores the view. Top and Side isolate horizontal and vertical motion. Align sonar rotates the top view so local +X is up and +Y is left, matching the image. Pool frame restores the world axes.
@@ -157,13 +162,24 @@ Choose By angle first. The left image plots fresh bearings. The right projects s
 
 ## Mission
 
-Select Mission in the lower panel. Load practice A or finals if needed. Start mission holds the vehicle still for calibration, follows a planned path, then collects 400 pings at each stop. A second viewpoint can resolve an uncertain search. Home searches for the same gate again. Start Test recording first for a local mission-results.csv.
+### Reading Autonomy
+Circles show the planned search zones. Purple marks the current zone and hypotheses. Red dots are obstacle inputs. Shaded red cells are excluded by the last plan, including clearance and assumed task footprints. Dark teal shows cells explored by Dijkstra. Unknown space may still be traversable.
+
+Green cells are allowed observation stops. The amber path leads to the chosen stop. The cyan marker and trail use estimated positions. Green outlines mark accepted candidates. The planner map omits simulated positions and physical obstacle geometry.
+
+Switch to Wavefront to watch a subset of the transmitted pings in slow motion. Each front keeps its own launch position and bearing. Mission Pause freezes acquisition and front ages.
+
+Select Mission and load Practice or Finals. **Mission + XY** combines live vehicle error, last accepted scan statistics, tracking and station scores. **Seed** cycles the reference layout and 16 variations while stopped. Start Test recording first for a local mission-results.csv.
+
+**Outlines** overlays the last three registered sweeps. White lines follow measured edges, purple segments show shadow spans and cyan squares mark confirmed tracks. Older edges fade. The outline can include false echoes and only covers visible surfaces. A wide Autonomy panel also shows an 8 m detail view. Hide the sonar panel to make room.
+
+Start mission holds the vehicle still for calibration, follows a planned path, then collects 400 pings at each stop. Blocked routes can trigger lateral scouting. Recon turns towards the tentative centre for a second view. Home searches for the same gate again. See [Sonar autonomy](autonomy.md) for the decision cycle.
 
 ### Speed and position
-The m/s control sets the mission speed limit. Sim changes playback speed. Motion bias adds execution error between sonar fixes. The controller integrates commands and assumes fixed heading and depth. Amber shows the plan and cyan the estimated trail.
+The m/s control sets the mission speed limit. Sim changes playback speed. Motion bias adds execution error between sonar fixes. The controller integrates commands with known heading and fixed depth. Amber shows the plan and cyan the estimated trail.
 
 ### Results
-Each task reports station centre error, Fix for AUV error and search count. Within 1 m includes skipped tasks in the denominator. Mean target error excludes missing estimates. Green marks a candidate, which can be the wrong object.
+The bottom row gives station centre error or the reason for a missing estimate. Current vehicle error compares estimated and simulated XY from the lower left corner of the pool. Track errors compare against individual components. Within 1 m includes skipped tasks in the denominator. Mean target error excludes missing estimates. Green marks a candidate, which can be the wrong object.
 
 ## Play and timing
 

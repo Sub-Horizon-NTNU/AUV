@@ -183,7 +183,9 @@ const auto &hemisphere() {
 }
 
 void scatter(const GeometricWavefront &front, const sonar::RayContact &hit, sonar::Vec3 incoming,
-             double remaining, double incident, WavefrontFrame &frame, unsigned centre_contact) {
+             double remaining, double incident, WavefrontFrame &frame, unsigned centre_contact,
+             FrontTraceCache *cache, unsigned ray_id, unsigned segment,
+             const sonar::ObstacleQuery &scene, bool sparse) {
     // At simultaneous edge contacts there is no single scattering normal.
     if (hit.mask & (hit.mask - 1)) return;
     auto normal = hit.curved_normal;
@@ -214,10 +216,29 @@ void scatter(const GeometricWavefront &front, const sonar::RayContact &hit, sona
     const auto v = cross(normal, u);
     const double energy = incident * fraction * std::exp(-front.absorption_per_m * remaining) /
                           std::max(1.0, remaining * remaining);
-    for (const auto &p : hemisphere()) {
+    // All samples from this contact travel on fixed rays. Only their travel
+    // distance and energy change between frames.
+    FrontTraceCache::DiffuseStops *stops = nullptr;
+    if (cache) {
+        for (auto &entry : cache->stops)
+            if (entry.ray_id == ray_id && entry.segment == segment) stops = &entry;
+        if (!stops) {
+            cache->stops.push_back({ray_id, segment, {}});
+            stops = &cache->stops.back();
+            stops->distances.fill(-1);
+        }
+    }
+    // A fixed subset of the same directions avoids flicker and retains
+    // the original per-dot brightness when several pulses overlap.
+    for (unsigned i = sparse ? 4U : 0U; i < diffuse_directions; i += sparse ? 8U : 1U) {
+        const auto &p = hemisphere()[i];
         const auto direction = u * p.x + v * p.y + normal * p.z;
-        const auto stop = sonar::next_contact(hit.position_m, direction, front.pool, front.boxes);
-        if (remaining <= stop.distance_m) {
+        double distance = stops ? stops->distances[i] : -1;
+        if (distance < 0) {
+            distance = sonar::next_contact(hit.position_m, direction, front.pool, scene).distance_m;
+            if (stops) stops->distances[i] = distance;
+        }
+        if (remaining <= distance) {
             frame.diffuse.push_back({hit.position_m + direction * remaining,
                                      energy * (2 * p.z / diffuse_directions)});
         }
@@ -240,7 +261,8 @@ bool diffuse_probe(const GeometricWavefront &geometry, const WavefrontRay &ray) 
 }
 
 History trace_front_ray(const GeometricWavefront &geometry, const WavefrontRay &ray,
-                        double traveled_m, WavefrontFrame &frame, bool diffuse) {
+                        double traveled_m, WavefrontFrame &frame, bool diffuse, FrontTraceCache *cache,
+                        const sonar::ObstacleQuery &scene, bool sparse) {
     ConvexSpread spread;
     auto position = geometry.origin_m;
     auto direction = ray.direction;
@@ -258,8 +280,21 @@ History trace_front_ray(const GeometricWavefront &geometry, const WavefrontRay &
     std::uint64_t path = 14695981039346656037ULL;
     unsigned segment = 0;
     while (remaining > 0 && segment < contact_limit) {
-        const auto contact =
-            sonar::next_contact(position, direction, geometry.pool, geometry.boxes);
+        sonar::RayContact contact;
+        if (cache && segment < cache->contacts.size()) {
+            auto &layer = cache->contacts[segment];
+            if (layer.empty()) {
+                sonar::RayContact unknown;
+                unknown.distance_m = -1;
+                layer.resize(geometry.rays.size(), unknown);
+            }
+            auto &stored = layer[ray.ray_id];
+            if (stored.distance_m < 0)
+                stored = sonar::next_contact(position, direction, geometry.pool, scene);
+            contact = stored;
+        } else {
+            contact = sonar::next_contact(position, direction, geometry.pool, scene);
+        }
         if (contact.distance_m > remaining) {
             position = position + direction * remaining;
             remaining = 0;
@@ -274,7 +309,8 @@ History trace_front_ray(const GeometricWavefront &geometry, const WavefrontRay &
                 std::exp(log_survival - geometry.absorption_per_m * inbound) /
                 std::max(1.0, inbound * inbound);
             const bool centre = ray.ray_id % geometry.vertical_rays == geometry.vertical_rays / 2;
-            scatter(geometry, contact, direction, remaining, incident, frame, centre ? segment : 0);
+            scatter(geometry, contact, direction, remaining, incident, frame, centre ? segment : 0,
+                    cache, ray.ray_id, segment, scene, sparse);
         }
         if (geometry.boxes.empty() && segment == 3) return {};
         hit_object |= contact.obstacle_id != 0;
@@ -341,17 +377,30 @@ History trace_front_ray(const GeometricWavefront &geometry, const WavefrontRay &
 }
 
 void sample_box_scene(const GeometricWavefront &geometry, double traveled_m, WavefrontFrame &frame,
-                      bool diffuse) {
+                      bool diffuse, FrontTraceCache *cache, bool sparse) {
+    const sonar::ObstacleQuery scene(geometry.boxes);
     std::vector<History> paths;
     paths.reserve(geometry.rays.size());
     for (const auto &ray : geometry.rays) {
         paths.push_back(trace_front_ray(geometry, ray, traveled_m, frame,
-                                        diffuse && diffuse_probe(geometry, ray)));
+                                        diffuse && diffuse_probe(geometry, ray), cache, scene, sparse));
     }
+    // Most mesh edges occupy a small part of the pool. Cull once per front
+    // instead of rechecking the entire course twice for every adjacent pair.
+    if (frame.points.empty()) return;
+    auto lo = frame.points.front().position_m, hi = lo;
+    for (const auto &point : frame.points) {
+        const auto p = point.position_m;
+        lo = {std::min(lo.x,p.x), std::min(lo.y,p.y), std::min(lo.z,p.z)};
+        hi = {std::max(hi.x,p.x), std::max(hi.y,p.y), std::max(hi.z,p.z)};
+    }
+    const auto nearby = sonar::obstacles_in_bounds(geometry.boxes, lo, hi);
     const auto blocked = [&](std::size_t a, std::size_t b) {
+        // A folded seam may extend beyond both original endpoints.
+        const auto &boxes = a < paths.size() && b < paths.size() ? nearby : geometry.boxes;
         const auto x = frame.points[a].position_m, y = frame.points[b].position_m;
-        return sonar::obstacle_blocks_segment(geometry.boxes, x, y) ||
-               sonar::obstacle_blocks_segment(geometry.boxes, y, x);
+        return sonar::obstacle_blocks_segment(boxes, x, y) ||
+               sonar::obstacle_blocks_segment(boxes, y, x);
     };
     std::vector<double> splits;
     const auto link = [&](std::size_t a, std::size_t b) {
@@ -473,7 +522,7 @@ WavefrontFrame GeometricWavefront::sample_at_time(double time_s, double horizon_
 }
 
 void GeometricWavefront::sample_into(double time_s, WavefrontFrame &frame, double horizon_s,
-                                    bool include_diffuse) const {
+                                    bool include_diffuse, FrontTraceCache *cache, bool sparse_diffuse) const {
     if (!std::isfinite(time_s) || time_s < 0) {
         throw std::invalid_argument("geometric wavefront time must be finite and nonnegative");
     }
@@ -489,13 +538,14 @@ void GeometricWavefront::sample_into(double time_s, WavefrontFrame &frame, doubl
     frame.points.reserve(rays.size());
     frame.links.reserve(2 * rays.size());
     if (!boxes.empty()) {
-        sample_box_scene(*this, traveled_m, frame, include_diffuse);
+        sample_box_scene(*this, traveled_m, frame, include_diffuse, cache, sparse_diffuse);
         return;
     }
     std::vector<std::array<int, 3>> cells(rays.size());
     for (const auto &ray : rays) {
         if (include_diffuse && diffuse_probe(*this, ray)) {
-            trace_front_ray(*this, ray, traveled_m, frame, true);
+            trace_front_ray(*this, ray, traveled_m, frame, true, cache,
+                            sonar::ObstacleQuery(boxes), sparse_diffuse);
         }
         const auto position = origin_m + ray.direction * traveled_m;
         frame.points.push_back({ray.ray_id,

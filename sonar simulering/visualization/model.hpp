@@ -37,6 +37,7 @@ struct EmittedFront {
     unsigned angle_grad{};
     unsigned revision{};
     double age_s{};
+    mutable FrontTraceCache cache{};
 };
 
 struct WallTrackingPrior {
@@ -251,6 +252,14 @@ struct Model {
     SettingsTab settings_tab{SettingsTab::Pool};
     bool wavefront_mode{};
     bool show_diffuse{true};
+    bool full_diffuse{};
+    bool show_autonomy{};
+    bool show_outlines{true};
+    bool hide_sonar{};
+    bool autonomy_visible() const {
+        return show_autonomy && sonar::is_robosub(config.varied_obstacles) &&
+               projection == Projection::Top && !move_sonar_mode && !sonar_aligned;
+    }
     bool all_returns{true};
     bool move_sonar_mode{};
     bool position_dragging{};
@@ -259,6 +268,7 @@ struct Model {
     bool preview_move(sonar::Vec3 position);
     GeometricWavefront wavefront;
     std::filesystem::path config_path;
+    mutable FrontTraceCache front_cache;
     std::size_t selected{};
     double progress{};
     bool playing{true};
@@ -366,6 +376,7 @@ struct Model {
     std::ofstream test_output;
     std::chrono::steady_clock::time_point test_started;
     void refresh_accuracy(bool count_sample);
+    void update_tracks(std::optional<PointXY> center);
     void set_inference_options(FilterStrength strength, ObjectEvidence evidence, bool use_rescan);
     void record_test_sample();
     unsigned route_index{};
@@ -387,7 +398,12 @@ struct Model {
     std::future<ScanSnapshot> route_future;
     void invalidate_route_work();
     void advance_mission(double seconds);
+    void replace_front(GeometricWavefront next);
+    void age_fronts(double seconds);
+    void emit_mission_front(unsigned heading);
+    double next_mission_front_s{};
     void finish_mission_sweep();
+    void map_mission_edges();
     void plan_mission_leg();
     void complete_task(const std::string &outcome, std::optional<PointXY> candidate);
     void clear_mission_scan();

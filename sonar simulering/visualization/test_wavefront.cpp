@@ -380,6 +380,22 @@ void diffuse_transport() {
     check(frame.diffuse.empty(), "perfectly smooth wall has no diffuse branch");
     front.boxes = {{{7, 2, 1}, {8, 3, 2}, 0.75, sonar::ObstacleShape::Box, 1, 0, 0.0004}};
     front.sample_into(2.4 / c, frame, 0, true);
+    viewer::FrontTraceCache cache;
+    viewer::WavefrontFrame cached;
+    front.sample_into(2.4 / c, cached, 0, true, &cache, true);
+    check(!cached.diffuse.empty() && cached.diffuse.size() < frame.diffuse.size(),
+          "sparse display uses a subset of the hemisphere");
+    front.sample_into(1.0 / c, cached, 0, true, &cache);
+    check(cached.diffuse.empty(), "rewinding before contact hides cached scattering");
+    front.sample_into(2.4 / c, cached, 0, true, &cache);
+    check(cached.diffuse.size() == frame.diffuse.size() && cached.links == frame.links,
+          "full display restores clipped samples after sparse mode");
+    for (std::size_t i = 0; i < frame.diffuse.size(); ++i) {
+        near(sonar::length(cached.diffuse[i].position_m - frame.diffuse[i].position_m), 0,
+             "cached scatter position");
+        near(cached.diffuse[i].relative_energy, frame.diffuse[i].relative_energy,
+             "cached scatter energy");
+    }
     check(!frame.diffuse.empty() && frame.centre_split &&
           frame.centre_split->specular + frame.centre_split->diffuse <= 0.75,
           "local object roughness overrides the pool");

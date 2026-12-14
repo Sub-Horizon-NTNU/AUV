@@ -1,6 +1,8 @@
 #include "sonar/robosub.hpp"
 
 #include <cmath>
+#include <array>
+#include <random>
 #include <stdexcept>
 
 namespace sonar {
@@ -13,6 +15,18 @@ constexpr double pi = 3.14159265358979323846;
 struct Station {
     RoboSubCourse &course;
     double x, y, yaw;
+
+    Station(RoboSubCourse &scene, double x_m, double y_m, double angle)
+        : course(scene), x(x_m), y(y_m), yaw(angle) {
+        if (!scene.seed) return;
+        // Translate the entire assembly, including its scoring centre. A
+        // bounded disk keeps each centre inside its original course sector.
+        std::mt19937 rng(scene.seed + 7919U * static_cast<unsigned>(scene.solids.size()));
+        const double direction = 2 * pi * rng() / rng.max();
+        const double radius = 0.20 * std::sqrt(double(rng()) / rng.max());
+        x += radius * std::cos(direction);
+        y += radius * std::sin(direction);
+    }
 
     void part(CoursePart kind, Vec3 offset, Vec3 size, ObstacleShape shape = ObstacleShape::Box,
               double turn = 0) const {
@@ -153,8 +167,9 @@ struct Station {
     }
 };
 
-RoboSubCourse build_course(bool finals) {
+RoboSubCourse build_course(bool finals, unsigned seed) {
     RoboSubCourse course;
+    course.seed = seed;
     // Digitized station centres from the unscaled plan views on pp. 80 and 82.
     if (finals) {
         Station{course, 4.8, 18.5, 0.50}.gate();
@@ -203,12 +218,18 @@ RoboSubCourse build_course(bool finals) {
 
 } // namespace
 
-const RoboSubCourse &robosub_course(unsigned layout) {
-    static const auto practice = build_course(false);
-    static const auto finals = build_course(true);
-    if (layout == robosub_2026_layout) return practice;
-    if (layout == robosub_2026_finals) return finals;
-    throw std::invalid_argument("Unknown RoboSub course");
+const RoboSubCourse &robosub_course(unsigned layout, unsigned seed) {
+    if (!is_robosub(layout) || seed > course_variants)
+        throw std::invalid_argument("Unknown RoboSub course or seed");
+    static const auto courses = [] {
+        std::array<std::array<RoboSubCourse, course_variants + 1>, 2> all;
+        for (unsigned i = 0; i <= course_variants; ++i) {
+            all[0][i] = build_course(false, i);
+            all[1][i] = build_course(true, i);
+        }
+        return all;
+    }();
+    return courses[layout == robosub_2026_finals ? 1 : 0][seed];
 }
 
 void select_robosub_course(Config &config, unsigned layout) {

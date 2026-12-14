@@ -12,6 +12,12 @@
 #include <stdexcept>
 #include <string>
 
+#ifdef _WIN32
+namespace viewer {
+bool memory_pressure(bool wavefront, bool scanning, bool route, std::size_t fronts);
+}
+#endif
+
 namespace {
 
 // Texture objects must be released before their window's graphics context.
@@ -55,6 +61,7 @@ int main(int argc, char **argv) {
         std::filesystem::path screenshot_path;
         bool smoke_test = false;
         bool wavefront_mode = false;
+        bool show_diffuse = true;
         bool scattering_controls = false;
         bool receiver_controls = false;
         bool object_filter_controls = false;
@@ -88,6 +95,7 @@ int main(int argc, char **argv) {
         bool details = false;
         bool move_sonar = false;
         bool mission = false;
+        bool autonomy = false, hide_sonar = false;
         for (int index = 1; index < argc; ++index) {
             const std::string argument = argv[index];
             if (argument == "--smoke-test") {
@@ -160,6 +168,12 @@ int main(int argc, char **argv) {
                 align_sonar = true;
             } else if (argument == "--wavefront") {
                 wavefront_mode = true;
+            } else if (argument == "--no-diffuse") {
+                show_diffuse = false;
+            } else if (argument == "--autonomy") {
+                autonomy = true;
+            } else if (argument == "--hide-sonar") {
+                hide_sonar = true;
             } else if (argument == "--settings") {
                 pool_controls = true;
             } else if (argument == "--receiver") {
@@ -192,10 +206,11 @@ int main(int argc, char **argv) {
                 (argument == "--width" ? window_width : window_height) = dimension;
             } else if (argument == "--help") {
                 std::cout
-                    << "sonar_viewer [--config FILE] [--wavefront] [--scattering] [--smoke-test] "
+                    << "sonar_viewer [--config FILE] [--wavefront] [--no-diffuse] [--scattering] [--smoke-test] "
                        "[--screenshot FILE.png] [--width N --height N] [--guide] [--scan360] "
                        "[--align-sonar] [--returns] [--details] [--move-sonar] [--vehicle] "
-                       "[--display] [--denoise] [--sweep-coverage N] [--compare-motion] [--mission]\n"
+                    "[--display] [--denoise] [--sweep-coverage N] [--compare-motion] [--mission] "
+                    "[--autonomy] [--hide-sonar]\n"
                        "Interactive stationary Ping360 model. Illustrative defaults if no config.\n"
                        "Arrows: angle/echo, Space: pause, Escape: close.\n"
                        "Smoke test renders 8 frames then exits. Screenshot is written only when "
@@ -208,6 +223,7 @@ int main(int argc, char **argv) {
             }
         }
         viewer::Model model(config_path);
+        model.show_diffuse = show_diffuse;
         if (restore_saved || (config_path.empty() && !smoke_test && !benchmark_frames)) {
             model.refresh_saved_setups(viewer::setup_directory());
             if (!model.saved_setups.empty()) {
@@ -269,7 +285,14 @@ int main(int argc, char **argv) {
         if (precise_object) {
             model.localize_nearest_object();
         }
-        model.compare_motion = compare_motion;
+        model.hide_sonar = hide_sonar;
+        model.show_autonomy = autonomy;
+        if (autonomy) {
+            model.projection = viewer::Projection::Top;
+            model.sonar_aligned = false;
+            model.transport_tab = viewer::TransportTab::Mission;
+        }
+        model.compare_motion = compare_motion && !hide_sonar && !autonomy;
         if (coordinates_qa) {
             model.transport_tab = viewer::TransportTab::Coords;
         } else if (playback_qa) {
@@ -294,11 +317,11 @@ int main(int argc, char **argv) {
             model.progress = 0.3;
             model.playing = false;
         }
-        if (smoke_test && wavefront_mode) {
+        if (smoke_test && wavefront_mode && !mission) {
             model.progress = 0.43;
             model.playing = false;
         }
-        if (benchmark_frames) {
+        if (benchmark_frames && !mission) {
             model.progress = 0.43;
             model.playing = false;
             if (!model.route_calibrating) {
@@ -339,6 +362,19 @@ int main(int argc, char **argv) {
         double render_cpu_ms = 0;
         double submit_cpu_ms = 0;
         while (!WindowShouldClose()) {
+#ifdef _WIN32
+            if (!smoke_test && !benchmark_frames &&
+                viewer::memory_pressure(model.wavefront_mode, model.scan_playing,
+                                        model.route_playing, model.emitted_fronts.size())) {
+                SetWindowTitle("Ping360 - Paused at 4 GiB private memory. Escape to close");
+                // Stop both rendering and simulation. Keep the window responsive.
+                while (!WindowShouldClose() && !IsKeyPressed(KEY_ESCAPE)) {
+                    WaitTime(0.1);
+                    PollInputEvents();
+                }
+                return 1;
+            }
+#endif
             if (IsKeyPressed(KEY_ESCAPE) && !camera_input.dragging) {
                 if (model.position_dragging) {
                     model.position_dragging = false;
@@ -362,7 +398,8 @@ int main(int argc, char **argv) {
                 }
             }
             const auto layout =
-                viewer::calculate_layout(GetScreenWidth(), GetScreenHeight(), model.profile_open);
+                viewer::calculate_layout(GetScreenWidth(), GetScreenHeight(), model.profile_open,
+                                         model.hide_sonar);
             const int target_width = std::max(1, static_cast<int>(layout.world.width));
             const int target_height = std::max(1, static_cast<int>(layout.world.height));
             if (graphics.world.texture.width != target_width ||
@@ -375,8 +412,9 @@ int main(int argc, char **argv) {
             }
             viewer::update_camera_input(model, layout, camera_input, GetMousePosition());
             const Vector2 mouse = GetMousePosition();
-            model.tick(static_cast<double>(GetFrameTime()) * model.simulation_speed);
-            const bool comparing = model.compare_motion && model.sweep.has_value();
+            const double elapsed = mission && benchmark_frames ? 1.0 / 60 : GetFrameTime();
+            model.tick(elapsed * model.simulation_speed);
+            const bool comparing = !model.hide_sonar && model.compare_motion && model.sweep.has_value();
             const auto render_begin = std::chrono::steady_clock::now();
             if (!comparing && model.projection == viewer::Projection::Perspective) {
                 viewer::render_world(model, graphics.world, graphics.font);
@@ -384,8 +422,9 @@ int main(int argc, char **argv) {
             render_cpu_ms += std::chrono::duration<double, std::milli>(
                                  std::chrono::steady_clock::now() - render_begin)
                                  .count();
-            viewer::update_sonar_texture(model, graphics.sonar_image,
-                comparing ? viewer::SonarImageMode::CorrectedSweep : viewer::SonarImageMode::Display);
+            if (!model.hide_sonar)
+                viewer::update_sonar_texture(model, graphics.sonar_image,
+                    comparing ? viewer::SonarImageMode::CorrectedSweep : viewer::SonarImageMode::Display);
             if (comparing) {
                 viewer::update_sonar_texture(model, graphics.raw_comparison, viewer::SonarImageMode::RawSweep);
             }

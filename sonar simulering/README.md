@@ -46,8 +46,10 @@ intersections, the viewer and the footprint scoring.
 See [mixed benchmark results](docs/benchmarks/README.md#mixed-objects-2026-12-12).
 
 **Wavefront** uses the same collision geometry as the sonar. Each pulse keeps
-the obstacle positions from its launch. **Hide diffuse samples** hides the
-green overlay only. To change the simulated returns use the scattering
+the obstacle positions from its launch. **Diffuse** cycles between automatic
+density, hidden and full sampling of the green overlay. Use **Display → Autonomy**
+on a RoboSub course to see the planner grid, and **Hide sonar** to expand
+the map. To change the simulated returns use the scattering
 settings. In the roughness model, `backscatter_fraction` controls the
 diffuse contribution while the specular share is set by roughness and angle.
 

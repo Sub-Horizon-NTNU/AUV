@@ -14,8 +14,8 @@ double distance(PointXY a, PointXY b) {
 
 // The only access to station centres. Scoring never selects an observation,
 // changes the search state or supplies the controller with a correction.
-double station_error(unsigned layout, sonar::CoursePart kind, PointXY selected) {
-    for (const auto &station : sonar::robosub_course(layout).stations) {
+double station_error(unsigned layout, unsigned seed, sonar::CoursePart kind, PointXY selected) {
+    for (const auto &station : sonar::robosub_course(layout,seed).stations) {
         if (station.kind == kind)
             return distance(selected, {station.position.x, station.position.y});
     }
@@ -40,9 +40,6 @@ void Model::clear_mission_scan() {
     history.clear();
     precise_fix.reset();
     object_stack.reset();
-    object_tracks.clear();
-    scan_position_error_m.reset();
-    candidate_accuracy = object_accuracy = {};
     mission.headings = 0;
     ++scan_revision;
     ++estimate_revision;
@@ -59,10 +56,10 @@ void Model::start_mission() {
     set_route_control(RouteControl::Estimated);
     projection = Projection::Top;
     move_sonar_mode = position_dragging = sonar_aligned = compare_motion = false;
-    live_ping_preview = wavefront_mode = false;
+    live_ping_preview = false;
     channel = Channel::Combined;
     estimated_pool = false;
-    emitted_fronts.clear();
+    restart_playback();
     navigation_trail.clear();
     position_anchor.reset();
     route_command_position = {};
@@ -70,6 +67,10 @@ void Model::start_mission() {
     scene_position_count = 0;
     scene_object_errors = {};
     mission.reset(config.varied_obstacles);
+    mission.launch_yaw_deg = config.pose.yaw_deg;
+    object_tracks.clear();
+    scan_position_error_m.reset();
+    candidate_accuracy = object_accuracy = {};
     clear_mission_scan();
     error = false;
     status = "Stationary calibration. The mission needs a two-axis sonar fix.";
@@ -96,28 +97,34 @@ void Model::complete_task(const std::string &outcome, std::optional<PointXY> can
     result.attempts = outcome == "No route" ? m.retries : m.retries + 1;
     result.hypotheses = static_cast<unsigned>(m.hypotheses.size());
     result.fix_error_m = scan_position_error_m;
-    if (candidate) result.error_m = station_error(m.layout, zone.kind, *candidate);
+    if (candidate) result.error_m = station_error(m.layout, config.course_seed, zone.kind, *candidate);
     if (test_recording()) {
         const auto file = live_test.csv.parent_path() / "mission-results.csv";
         std::error_code ec;
         const bool header = !std::filesystem::exists(file, ec) || std::filesystem::file_size(file,ec) == 0;
         std::ofstream out(file, std::ios::app);
         if (header)
-            out << "layout,task,sim_s,outcome,sweeps,hypotheses,estimate_x_m,estimate_y_m,station_error_m,fix_error_m,speed_limit_m_s,motion_bias\n";
+            out << "layout,task,sim_s,outcome,sweeps,hypotheses,estimate_x_m,estimate_y_m,station_error_m,fix_error_m,speed_limit_m_s,motion_bias,course_seed,scouts\n";
         out << m.layout << ',' << zone.name << ',' << m.seconds << ',' << outcome << ','
             << result.attempts << ',' << result.hypotheses << ',';
         if (candidate) out << (*candidate)[0] << ',' << (*candidate)[1] << ',' << *result.error_m;
         else out << ",,";
         out << ',';
         if (result.fix_error_m) out << *result.fix_error_m;
-        out << ',' << m.speed_limit << ',' << route_motion_bias << '\n';
+        out << ',' << m.speed_limit << ',' << route_motion_bias << ',' << config.course_seed
+            << ',' << m.scout_origins.size() << '\n';
         out.close();
         if (!out) live_test.error = "Could not save mission results.";
     }
     m.results.push_back(result);
     ++m.task;
+    m.scout_origins.clear();
+    m.scouting = false;
     m.retries = m.replans = 0;
     m.previous_stop.reset();
+    if (m.inspection_focus) m.turn_to_deg = m.launch_yaw_deg;
+    m.inspection_focus.reset();
+    m.first_view.clear();
     m.hypotheses.clear();
     if (m.task == m.zones.size()) {
         m.phase = MissionPhase::Complete;
@@ -130,19 +137,34 @@ void Model::complete_task(const std::string &outcome, std::optional<PointXY> can
 
 void Model::plan_mission_leg() {
     auto &m = mission;
-    while (m.active()) {
+    if (m.active()) {
         if (m.plan(clearance(config))) {
-            status = std::string("Approaching ") + m.zones[m.task].name +
+            status = m.inspection_focus ? "Inspecting Recon from a second angle before choosing a centre." :
+                std::string("Approaching ") + m.zones[m.task].name +
                 " using the last sonar fix and commanded displacement.";
             return;
         }
-        complete_task("No route", {});
+        if (m.scout_origins.size() < Mission::max_scouts && m.plan(clearance(config), true)) {
+            m.scout_origins.push_back(m.position);
+            ++m.scouts_used;
+            const auto left = sonar_to_pool_direction({0,1,0});
+            const auto p = m.path.back();
+            m.scout_side = (p[0]-m.position[0])*left.x + (p[1]-m.position[1])*left.y >= 0
+                ? "Scout left" : "Scout right";
+            status = std::string(m.scout_side) + " for a fresh sweep. Route to " +
+                     m.zones[m.task].name + " is blocked.";
+            return;
+        }
+        stop_mission();
+        status = std::string("No clear route or new viewpoint for ") + m.zones[m.task].name +
+                 ". Stopped without skipping stations.";
     }
 }
 
 void Model::finish_mission_sweep() {
     auto &m = mission;
     const bool calibration = m.phase == MissionPhase::Calibrate;
+    const bool scouting = m.scouting;
     const auto centre = pool_coordinates(estimate).center_xy_m;
     if (centre) {
         const auto direction = sonar_to_pool_direction({(*centre)[0], (*centre)[1], 0});
@@ -150,10 +172,22 @@ void Model::finish_mission_sweep() {
         if (!calibration && distance(fix,m.position) > 1.5) {
             estimate_rejected = true;
         } else {
+            if (m.checking_contact && !m.contact_vetoes.empty()) {
+                auto &last = m.contact_vetoes.back();
+                last[0] += fix[0]-m.position[0];
+                last[1] += fix[1]-m.position[1];
+            }
             m.position = fix;
             m.trail.push_back(fix);
             position_anchor = PositionAnchor{*centre, config.pose.position_m, config.pose.yaw_deg, route_command_position};
         }
+    }
+    m.checking_contact = false;
+    if (centre && !estimate_rejected) {
+        update_tracks(*centre);
+        map_mission_edges();
+    } else {
+        ++m.rejected_fixes;
     }
     refresh_accuracy(true);
     record_test_sample();
@@ -169,23 +203,37 @@ void Model::finish_mission_sweep() {
             return;
         }
         m.hypotheses.clear();
-        complete_task("No fix", {});
+        if (!scouting) complete_task("No fix", {});
     } else {
         m.relocalizations = 0;
         m.observe(estimate.objects, config.pose.yaw_deg, scan);
-        if (!calibration) {
+        m.obstacles.insert(m.obstacles.end(), m.contact_vetoes.begin(), m.contact_vetoes.end());
+        if (!calibration && !scouting) {
+            const bool recon = m.zones[m.task].kind == sonar::CoursePart::Recon;
+            const bool compare = recon && m.retries && !m.first_view.empty();
+            const bool had_candidates = !m.hypotheses.empty();
+            if (compare) m.compare_views();
             const auto &h = m.hypotheses;
             const bool conflict = std::any_of(h.begin(), h.end(), [&](const auto &other) {
                 return other.score >= h.front().score * 0.85 && distance(h.front().point,other.point) > 0.85;
             });
             if (m.task == 0 && conflict) m.gate_posts.reset();
-            if (!h.empty() && h[0].score >= 0.45 && !conflict) {
-                complete_task("Candidate", h.front().point);
+            if (recon && !m.retries) {
+                // Even a high-scoring pair may be two crates on the same side.
+                m.previous_stop = m.position;
+                ++m.retries;
+                m.inspection_focus = m.zones[m.task].prior;
+                if (!h.empty() && h.front().score >= 0.45) {
+                    m.first_view = h;
+                    m.inspection_focus = h.front().point;
+                }
+            } else if (!h.empty() && h[0].score >= 0.45 && !conflict) {
+                complete_task(recon && !compare ? "Single view" : "Candidate", h.front().point);
             } else if (!m.retries) {
                 ++m.retries;
                 m.previous_stop = m.position;
             } else {
-                complete_task(conflict ? "Ambiguous" : "Missing", {});
+                complete_task(conflict || (compare && had_candidates) ? "Ambiguous" : "Missing", {});
             }
         }
     }
@@ -193,10 +241,25 @@ void Model::finish_mission_sweep() {
     plan_mission_leg();
 }
 
+// Show a subset of actual ping launches at the diagnostic display speed.
+// The pose can change several times in one frame during accelerated transit.
+void Model::emit_mission_front(unsigned heading) {
+    if (!wavefront_mode || !playing || (emission_started && mission.seconds < next_mission_front_s))
+        return;
+    if (emitted_fronts.size() >= 32) return;
+    const double age = std::max(0.0, mission.pending_s) / playback_seconds;
+    if (age > 1) return;
+    emitted_fronts.push_back({make_wavefront(config, heading, 8, 64), heading,
+                              scan_revision, age * display_horizon_s()});
+    next_mission_front_s = mission.seconds + 1 / emission_rate_hz();
+    emission_started = true;
+}
+
 void Model::advance_mission(double seconds) {
     auto &m = mission;
     const double interval = ping360_heading_interval(config.settings);
     try {
+        if (wavefront_mode && playing) age_fronts(seconds);
         if (m.hold_s > 0) {
             const double hold = std::min(m.hold_s, seconds);
             m.hold_s -= hold;
@@ -207,10 +270,38 @@ void Model::advance_mission(double seconds) {
         // Limit rendering latency without skipping samples on accelerated playback.
         const unsigned due = static_cast<unsigned>(std::min(8., std::floor(m.pending_s / interval)));
         if (!due) return;
+        if (m.turn_to_deg) {
+            // Keep a sweep at one pose. Turn at up to 25 degrees/s and
+            // check the hull at each step, including on the return turn.
+            for (unsigned i = 0; i < due; ++i) {
+                auto physical = config;
+                const double remaining = std::remainder(*m.turn_to_deg-config.pose.yaw_deg,360.);
+                const double step = std::clamp(remaining,-25*interval,25*interval);
+                physical.pose.yaw_deg = std::remainder(config.pose.yaw_deg+step,360.);
+                try {
+                    sonar::validate(physical);
+                } catch (const std::invalid_argument &) {
+                    m.turn_to_deg.reset();
+                    status = "Turn blocked. Keeping the last clear heading.";
+                    break;
+                }
+                config.pose = draft.pose = physical.pose;
+                m.pending_s -= interval;
+                m.seconds += interval;
+                if (std::abs(remaining-step) < 1e-6) {
+                    m.turn_to_deg.reset();
+                    break;
+                }
+            }
+            return;
+        }
         if (m.phase != MissionPhase::Transit) {
             const unsigned count = std::min(400 - m.headings, due);
-            m.pending_s -= interval * count;
-            m.seconds += interval * count;
+            for (unsigned i = 1; i <= count; ++i) {
+                m.pending_s -= interval;
+                m.seconds += interval;
+                emit_mission_front((ping.angle_grad + i) % 400);
+            }
             sample_mission_pings(count);
             return;
         }
@@ -239,7 +330,22 @@ void Model::advance_mission(double seconds) {
                 const double r = std::max(1e-9, std::hypot(delta[0],delta[1]));
                 m.obstacles.push_back({m.position[0]+delta[0]*clearance(config)/r,
                                        m.position[1]+delta[1]*clearance(config)/r});
-                plan_mission_leg();
+                m.contact_vetoes.push_back(m.obstacles.back());
+                // Nearby the last fix, prefer an immediate detour. After a
+                // long leg accumulated motion error can invalidate the map.
+                if (m.leg_m < 4.) {
+                    plan_mission_leg();
+                    return;
+                }
+                m.scouting = true;
+                m.checking_contact = true;
+                m.phase = MissionPhase::Sweep;
+                m.speed = 0;
+                m.path.clear();
+                m.next = 0;
+                live_ping_preview = false;
+                clear_mission_scan();
+                status = "Motion blocked. Checking position and obstacles before replanning.";
                 return;
             }
             config.pose = draft.pose = physical.pose;
@@ -250,11 +356,12 @@ void Model::advance_mission(double seconds) {
             if (m.trail.empty() || distance(m.trail.back(),m.position) > 0.15) m.trail.push_back(m.position);
             m.pending_s -= interval;
             m.seconds += interval;
+            emit_mission_front((ping.angle_grad + moved + 1) % 400);
         }
         if (moved) {
             ping = sonar::simulate_ping(config, (ping.angle_grad + moved) % 400);
             select_range(0);
-            wavefront = make_wavefront(config, ping.angle_grad, 8, 64);
+            replace_front(make_wavefront(config, ping.angle_grad, 8, 64));
             auto &row = scan[ping.angle_grad];
             row = ping.profile;
             for (const auto &bin : row) scan_reference = std::max(scan_reference, bin.combined_intensity());
@@ -265,7 +372,12 @@ void Model::advance_mission(double seconds) {
             m.speed = 0;
             live_ping_preview = false;
             clear_mission_scan();
-            status = std::string("Holding position for a 400-ping sweep at ") + m.zones[m.task].name;
+            if (m.inspection_focus && !m.scouting) {
+                const auto f = *m.inspection_focus;
+                m.turn_to_deg = std::atan2(f[1]-m.position[1],f[0]-m.position[0]) * 180 / 3.141592653589793;
+            }
+            status = m.scouting ? "Checking for a way around the obstruction from a new viewpoint." :
+                std::string("Holding position for a 400-ping sweep at ") + m.zones[m.task].name;
         }
     } catch (const std::exception &failure) {
         stop_mission();

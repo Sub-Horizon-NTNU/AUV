@@ -61,7 +61,7 @@ bool receiver_changed_at_same_pose(const sonar::Config &old, const sonar::Config
            old.pose.roll_deg == next.pose.roll_deg && old.obstacle_count == next.obstacle_count &&
            old.moving_obstacle_count == next.moving_obstacle_count &&
            old.obstacle_seed == next.obstacle_seed && old.obstacle_time_s == next.obstacle_time_s &&
-           old.varied_obstacles == next.varied_obstacles &&
+           old.varied_obstacles == next.varied_obstacles && old.course_seed == next.course_seed &&
            old.auv_body == next.auv_body && old.mount_height_m == next.mount_height_m &&
            a.layer_speed_delta_m_s == b.layer_speed_delta_m_s &&
            old.pool_fixture == next.pool_fixture && old.fixture_reflection == next.fixture_reflection &&
@@ -489,6 +489,35 @@ std::optional<double> ErrorSamples::percentile(unsigned percent) const {
     return values[rank - 1];
 }
 
+void Model::update_tracks(std::optional<PointXY> center) {
+    std::vector<TrackObservation> observations;
+    PointXY view{};
+    const bool registered = center && !estimate_rejected &&
+                            std::abs(config.pose.roll_deg) <= 1e-6 &&
+                            std::abs(config.pose.pitch_deg) <= 1e-6;
+    if (registered) {
+        const auto world_center = rotate_xy(*center, config.pose.yaw_deg);
+        view = {-world_center[0], -world_center[1]};
+        for (const auto &object : estimate.objects) {
+            const auto &p = object.center_xy_m;
+            const auto local = rotate_xy(p, config.pose.yaw_deg);
+            observations.emplace_back(PointXY{local[0] + view[0], local[1] + view[1]},
+                                      object.shadow_supported && !object.echo_supported);
+        }
+    }
+    if (sweep) {
+        // Keep the last pool position through a rear-facing sector. Bound
+        // stale memory by two nominal rotations at the route update rate.
+        const auto limit = static_cast<unsigned>(std::ceil(
+            800 * ping360_heading_interval(config.settings) / route_step_seconds));
+        const TrackCoverage coverage{scan, sweep->poses, config.pose.yaw_deg, limit};
+        update_object_tracks(object_tracks, observations, view, registered,
+                             config.settings.max_range_m, &coverage);
+    } else {
+        update_object_tracks(object_tracks, observations, view, registered, config.settings.max_range_m);
+    }
+}
+
 void Model::refresh_accuracy(bool count_sample) {
     const auto centre = pool_coordinates(estimate).center_xy_m;
     const auto &pool = config.pool;
@@ -628,6 +657,11 @@ void Model::install_snapshot(ScanSnapshot snapshot, bool preserve_playback, bool
         sonar::length(displacement) >= 0.01 ||
         snapshot.config.obstacle_time_s != config.obstacle_time_s ||
         snapshot.config.settings.water_time_s != config.settings.water_time_s;
+    if (!preserve_playback && !mission.zones.empty()) {
+        const auto speed = mission.speed_limit;
+        mission = {};
+        mission.speed_limit = speed;
+    }
     config = snapshot.config;
     if (!preserve_playback) {
         orbit_waypoints.reset();
@@ -645,7 +679,7 @@ void Model::install_snapshot(ScanSnapshot snapshot, bool preserve_playback, bool
     sweep = std::move(snapshot.sweep);
     scan_reference = snapshot.reference;
     particles = std::move(snapshot.particles);
-    wavefront = std::move(snapshot.wavefront);
+    replace_front(std::move(snapshot.wavefront));
     estimate = std::move(snapshot.estimate);
     sector = std::move(snapshot.sector);
     estimate_rejected = false;
@@ -717,34 +751,7 @@ void Model::install_snapshot(ScanSnapshot snapshot, bool preserve_playback, bool
             }
         }
     }
-    if (new_observation) {
-        std::vector<TrackObservation> observations;
-        PointXY view{};
-        const bool registered = center && !estimate_rejected &&
-                                std::abs(config.pose.roll_deg) <= 1e-6 &&
-                                std::abs(config.pose.pitch_deg) <= 1e-6;
-        if (registered) {
-            const auto world_center = rotate_xy(*center, config.pose.yaw_deg);
-            view = {-world_center[0], -world_center[1]};
-            for (const auto &object : estimate.objects) {
-                const auto &p = object.center_xy_m;
-                const auto local = rotate_xy(p, config.pose.yaw_deg);
-                observations.emplace_back(PointXY{local[0] + view[0], local[1] + view[1]},
-                                          object.shadow_supported && !object.echo_supported);
-            }
-        }
-        if (sweep) {
-            // Keep the last pool position through a rear-facing sector. Bound
-            // stale memory by two nominal rotations at the route update rate.
-            const auto limit = static_cast<unsigned>(std::ceil(
-                800 * ping360_heading_interval(config.settings) / route_step_seconds));
-            const TrackCoverage coverage{scan, sweep->poses, config.pose.yaw_deg, limit};
-            update_object_tracks(object_tracks, observations, view, registered,
-                                 config.settings.max_range_m, &coverage);
-        } else {
-            update_object_tracks(object_tracks, observations, view, registered, config.settings.max_range_m);
-        }
-    }
+    if (new_observation) update_tracks(center);
     refresh_accuracy(new_observation);
     ++scan_revision;
     ++estimate_revision;
@@ -818,7 +825,7 @@ void Model::start_live_test(const std::filesystem::path &directory) {
                        "short_rescan,sector_headings,sector_pulse_us,broad_pulse_us,"
                        "sweep_coverage_percent,captured_headings,sweep_window_s,obstacle_layout,"
                        "pool_fixture,beam_taper,surface_roughness_m,receiver_floor,receiver_span_db,edge_diffraction,"
-                       "auv_body,mount_height_m,layer_speed_delta_m_s,incremental_enabled,incremental_used\n";
+                       "auv_body,mount_height_m,layer_speed_delta_m_s,incremental_enabled,incremental_used,course_seed\n";
         record_test_sample();
     } catch (const std::exception &failure) {
         live_test.error = failure.what();
@@ -983,7 +990,7 @@ void Model::record_test_sample() {
                 << receiver.surface_roughness_m << ',' << receiver.receiver_floor << ','
                 << receiver.receiver_span_db << ',' << receiver.edge_diffraction << ','
                 << config.auv_body << ',' << config.mount_height_m << ',' << receiver.layer_speed_delta_m_s
-                << ',' << incremental_walls << ',' << estimate.incremental << '\n';
+                << ',' << incremental_walls << ',' << estimate.incremental << ',' << config.course_seed << '\n';
     test_output.flush();
     if (!test_output) {
         live_test.error = "Local test write failed; recording stopped.";
@@ -1273,7 +1280,7 @@ void Model::set_angle(unsigned angle, bool manual) {
     const auto pose = sweep && !live_ping_preview && !result.profile.empty()
         ? config_at_heading(config, sweep->poses[angle]) : config;
     auto front = make_wavefront(pose, angle);
-    wavefront = std::move(front);
+    replace_front(std::move(front));
     progress = 0;
     ping = std::move(result);
     selected = ping.echoes.size();
@@ -2322,6 +2329,41 @@ void Model::align_with_sonar() {
     camera_dragging = false;
 }
 
+void Model::map_mission_edges() {
+    // A display-only pass supplies both cues even when the operator chose
+    // echo-only navigation. Never feed these extra detections into planning.
+    std::vector<EstimatedObject> overlay;
+    const auto *objects = &estimate.objects;
+    if (!uses_contours(object_evidence) ||
+        !has_object_evidence(object_evidence, ObjectEvidence::Shadow)) {
+        overlay = infer_sector_objects(scan, estimate,
+            inference_options(config, filter_strength, ObjectEvidence::ShadowContour));
+        objects = &overlay;
+    }
+    auto &layers = mission.outlines;
+    if (layers.size() == 3) layers.erase(layers.begin());
+    auto &current = layers.emplace_back();
+    const auto world = [&](PointXY xy) {
+        const auto offset = rotate_xy(xy,config.pose.yaw_deg);
+        return PointXY{mission.position[0]+offset[0],mission.position[1]+offset[1]};
+    };
+    for (const auto &object : *objects) {
+        if (!object.contour || object.contour->edge.size() < 2) continue;
+        auto &outline = current.emplace_back();
+        PointXY sum{};
+        for (auto point : object.contour->edge) {
+            const auto p = world(point);
+            outline.edge.push_back(p);
+            sum[0] += p[0];
+            sum[1] += p[1];
+        }
+        const double n = static_cast<double>(outline.edge.size());
+        outline.centre = {sum[0]/n, sum[1]/n};
+        for (const auto &span : object.contour->shadow_spans)
+            outline.shadows.push_back({world(span[0]), world(span[1])});
+    }
+}
+
 void Model::sample_mission_pings(unsigned count) {
     // All headings in this batch share a stationary pose. Never infer from
     // the partial sweep or from the preview ping during transit.
@@ -2339,7 +2381,7 @@ void Model::sample_mission_pings(unsigned count) {
     ping = std::move(last);
     selected = ping.echoes.size();
     select_range(0);
-    wavefront = make_wavefront(config, ping.angle_grad, 8, 64);
+    replace_front(make_wavefront(config, ping.angle_grad, 8, 64));
     mission.headings += count;
     ++scan_revision;
     if (mission.headings == scan.size()) {
@@ -2347,6 +2389,21 @@ void Model::sample_mission_pings(unsigned count) {
         ++estimate_revision;
         finish_mission_sweep();
     }
+}
+
+void Model::replace_front(GeometricWavefront next) {
+    wavefront = std::move(next);
+    front_cache = {};
+}
+
+void Model::age_fronts(double seconds) {
+    const double horizon = display_horizon_s();
+    for (auto &front : emitted_fronts) front.age_s += seconds * horizon / playback_seconds;
+    emitted_fronts.erase(std::remove_if(emitted_fronts.begin(), emitted_fronts.end(),
+                                       [&](const EmittedFront &front) {
+                                           return front.age_s > horizon + 1e-12;
+                                       }),
+                         emitted_fronts.end());
 }
 
 void Model::tick(double seconds) {
@@ -2361,14 +2418,7 @@ void Model::tick(double seconds) {
     const double horizon = display_horizon_s();
     if (playing && wavefront_mode && (scan_playing || emission_started)) {
         // Immutable emission snapshots retain their launch pose and angle as the head moves.
-        for (auto &front : emitted_fronts) {
-            front.age_s += seconds * horizon / playback_seconds;
-        }
-        emitted_fronts.erase(std::remove_if(emitted_fronts.begin(), emitted_fronts.end(),
-                                            [&](const EmittedFront &front) {
-                                                return front.age_s > horizon + 1e-12;
-                                            }),
-                             emitted_fronts.end());
+        age_fronts(seconds);
         const auto emit = [&](double at) {
             const double age = (seconds - at) * horizon / playback_seconds;
             if (age > horizon + 1e-12 || emitted_fronts.size() >= 32) {

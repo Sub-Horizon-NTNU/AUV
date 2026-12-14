@@ -958,6 +958,14 @@ void robosub_layouts() {
         const auto &course = sonar::robosub_course(layout);
         const auto boxes = sonar::scene_boxes(config);
         const bool practice = layout == sonar::robosub_2026_layout;
+        auto variant = config;
+        variant.course_seed = 1;
+        const auto &shifted = sonar::robosub_course(layout, variant.course_seed);
+        const auto shift = shifted.stations.front().position - course.stations.front().position;
+        const auto moved = sonar::scene_boxes(variant).front().min_m - boxes.front().min_m;
+        check(std::hypot(shift.x,shift.y) > 0 && std::hypot(shift.x,shift.y) <= 0.20 &&
+              std::hypot(moved.x-shift.x,moved.y-shift.y)<1e-9,
+              "course variation moves the gate geometry with its scoring centre");
         const int gates = practice ? 5 : 3;
         check(boxes.size() == course.parts.size() && boxes.size() == config.obstacle_count,
               "all RoboSub solids enter the acoustic scene with a map category");

@@ -18,7 +18,7 @@ With a [viewer build](../README.md), run from the simulation directory.
 .\build-vscode\sonar_viewer.exe --config examples/robosub-2026.cfg
 ```
 
-1. Open **Mission** in the lower panel. For the combined finals course use
+1. Open **Mission + XY** in the lower panel. For the combined finals course use
    `examples/robosub-2026-finals.cfg` instead.
 2. Start recording in **Test** before selecting **Start mission** to save
    the full run. For immediate playback without setting up recording, append
@@ -26,7 +26,10 @@ With a [viewer build](../README.md), run from the simulation directory.
 3. Follow the amber plan and cyan estimated trail in **Top**. Green circles
    mark selected candidates. **Pause** preserves progress. **Stop** ends the
    run. Starting again calibrates at the current position. Reload the example
-   to repeat from the original start.
+   to repeat from the original start. **Seed** resets the start and cycles
+   through the reference course (0) and 16 reproducible variations. Each
+   assembly and its scoring centre shift together by at most 20 cm. The
+   planner uses the same zones for all seeds.
 4. Use **Sim** to accelerate the clock. The separate speed button selects
    0.20, 0.35, 0.50 or 0.75 m/s. The default is 0.35 m/s.
 
@@ -37,7 +40,10 @@ flowchart TD
     A[Calibrate at rest] --> B{Two-axis fix?}
     B -->|No| X[Stop]
     B -->|Yes| C[Plan to observation ring]
-    C -->|No route| N[Record outcome and advance]
+    C -->|No route| S{New lateral viewpoint available?}
+    S -->|No or limit reached| X
+    S -->|Yes| V[Move sideways and rescan]
+    V --> C
     C -->|Route available| D[Follow field using commanded motion]
     D -->|Blocked| R{Replans left?}
     R -->|Yes| C
@@ -48,16 +54,16 @@ flowchart TD
     L -->|Yes| X
     L -->|No| N
     F -->|Yes| G{Clear target hypothesis?}
-    G -->|Yes| N
-    G -->|First uncertain search| C
+    G -->|Yes after required views| N[Record outcome and advance]
+    G -->|First uncertain search or first Recon view| C
     G -->|Second uncertain search| N
     N -->|More tasks| C
     N -->|Home processed| Z[Finished]
 ```
 
 Each stationary sweep collects 400 bearings spaced 0.9° apart. At 50 m
-range the timing model gives about 33 simulated seconds per sweep. Seven
-sweeps including calibration therefore cost about 231 seconds before travel
+range the timing model gives about 33 simulated seconds per sweep. Eight
+sweeps including calibration and two Recon views cost about 264 seconds before travel
 or retries. Transit pings are previews. The planner updates its observations
 at stops, so an obstacle that appears during motion can go unnoticed.
 
@@ -69,7 +75,7 @@ the pool centre. A single wall cannot determine both coordinates.
 
 The [pool map](robosub-2026.md) uses metres from the lower left corner,
 with X right and Y up. Sonar X points forward and Y left. Let $R(\psi)$
-rotate sonar XY into pool XY using the fixed simulated yaw. Given the
+rotate sonar XY into pool XY using the simulated yaw at each stop. Given the
 estimated vector $c_s$ from the sonar to the pool centre and a measured
 local object point $q_s$, the controller computes
 
@@ -95,8 +101,9 @@ $$
 
 With bias off, the vehicle executes the command exactly unless the simulator
 blocks it. A new wall fix more than 1.5 m from the prediction is rejected.
-The first two consecutive lost fixes skip the current task and retain the
-motion prediction. The third stops the mission. Heading and depth stay fixed.
+After calibration a lost fix retains the motion prediction. It skips the task
+on a target sweep, while a scouting sweep retries navigation. The third
+consecutive loss stops the mission. Depth stays fixed. Heading is known.
 There is no DVL velocity, IMU estimate, camera or thruster feedback.
 
 ## How the AUV chooses where to stop
@@ -120,7 +127,7 @@ receiver radius plus 32 cm. Unknown space remains traversable. After a gate
 fit, the two measured uprights constrain the opening. On return, a lateral
 viewing penalty favours seeing both uprights face on.
 
-Every free cell within 20 cm of the observation radius is a possible goal.
+Normally every free cell within 20 cm of the observation radius is a possible goal.
 A retry excludes cells less than 1.6 m from the previous stop. Multi-source
 Dijkstra propagates cost from those goals. For cell $i$ and allowed neighbours
 $j$, the cheapest continuation has cost
@@ -137,12 +144,20 @@ falls near the goal. Grid turns do not model inertia.
 The simulator checks each attempted physical step against the actual scene.
 A veto adds an estimated obstacle ahead and triggers up to three replans per
 task. This is simulator assistance. A physical vehicle would need its own
-collision checks. A disconnected goal produces **No route** and advances.
+collision checks. A veto after at least 4 m of travel also triggers a fresh
+wall fix before replanning. The controller checks hull clearance during turns.
+
+If the goal is disconnected, the planner looks for a reachable stop up to
+3.5 m away with at least 0.9 m of lateral displacement. A fresh sweep there
+can clear a false obstruction or reveal another passage. It keeps physical
+vetoes and avoids revisiting previous scouting origins. After six scouts
+per task or when no viewpoint is reachable, the vehicle stops. A scouting
+sweep never scores a station.
 
 ## How a return becomes a candidate
 
-The search starts from the object filter's local observations. Gate and
-Slalom also inspect peaks in adjacent mixed profiles because thin posts can
+The search starts from the object filter's local observations. Gate,
+Slalom and Recon also inspect peaks in adjacent mixed profiles because thin posts can
 span only two bearings. Peaks within 16 cm of each other can support a post.
 The search does not read the simulator's echo labels or station centres.
 
@@ -150,7 +165,7 @@ The search does not read the simulator's echo labels or station centres.
 |---|---|
 | Gate and Home | Pair of uprights 2.97 ± 0.35 m apart. Reject orientations more than 0.45 rad from the expected gate axis. Use the midpoint. |
 | Slalom | Match the staggered three-row template. Require at least three slots across two rows within 28 cm of predicted slots. |
-| Recon | Pair of features 1.00 ± 0.35 m apart. Rank by support and spacing residual. Use the midpoint. |
+| Recon | Pair of features 1.00 ± 0.35 m apart. Rank midpoints by spacing, object scores and nearby features. Compare two views. |
 | Deploy and Restore | Rank individual candidates by angular support, echo and shadow evidence, and distance from the zone prior. |
 
 The leading score must reach 0.45. A competing hypothesis at least 85% as
@@ -159,12 +174,30 @@ one other viewpoint and evaluates fresh evidence. A remaining conflict is
 **Ambiguous**. Insufficient evidence is **Missing**. These scores rank
 hypotheses within a task and have no calibrated probability interpretation.
 
+### Why inspect Recon twice?
+
+Two crates on the same side can produce a plausible midpoint. A second
+360° sweep in place sees much the same surfaces. Instead the planner
+favours a viewpoint about 55° around the first estimate and 2.15 m from
+it, subject to clearance. With no usable estimate it looks towards the
+zone centre. The vehicle follows grid steps, turns towards the focus at up
+to 25°/s, holds still during acquisition and turns back before departure.
+
+The extra peak detector suppresses broad arcs when 14 or more of 25
+adjacent bearings peak within 8 cm of the same range. This heuristic can
+also suppress real features. Only first-view candidates with at least half
+the leading score enter the comparison. For each new
+centre it selects the best earlier match within 50 cm, penalizing separation.
+The output is their midpoint. Disagreement can yield **Ambiguous**. If
+only the second view offers usable evidence the log can show **Single view**.
+Even close agreement can reflect the same wrong structure twice.
+
 ## Reading a result
 
 The local test directory contains **scan-results.csv** for scan diagnostics
 and **mission-results.csv** for task outcomes. Each task row records simulated
 time, outcome, sweep and hypothesis counts, selected XY, station and vehicle
-errors, speed limit and bias setting. A blank error indicates no estimate.
+errors, speed limit, bias setting, seed and lateral scout count. A blank error indicates no estimate.
 
 **Within 1 m** divides spatial matches by processed tasks, including skipped
 tasks. The mean station error uses only returned estimates. Home scores the

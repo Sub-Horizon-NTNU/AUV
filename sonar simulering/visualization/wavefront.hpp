@@ -55,6 +55,17 @@ struct WavefrontRay {
     double launch_gain{1.0};
 };
 
+// Render-thread scratch owned by one immutable emission. Never reuse it for
+// another heading or scene. Deeper paths still trace exactly without caching.
+struct FrontTraceCache {
+    std::array<std::vector<sonar::RayContact>, 4> contacts;
+    struct DiffuseStops {
+        unsigned ray_id, segment;
+        std::array<double, diffuse_directions> distances;
+    };
+    std::vector<DiffuseStops> stops;
+};
+
 /**
  * Low-resolution GEOMETRIC wavefront in the Ping360 fan, not acoustic pressure,
  * an omnidirectional wave, interference, diffraction or a wave-equation solution.
@@ -93,7 +104,8 @@ struct GeometricWavefront {
     WavefrontFrame sample_at_time(double time_s, double horizon_s = 0) const;
     /// Same result as sample_at_time, retaining output vector capacities between calls.
     void sample_into(double time_s, WavefrontFrame &frame, double horizon_s = 0,
-                     bool include_diffuse = false) const;
+                     bool include_diffuse = false, FrontTraceCache *cache = nullptr,
+                     bool sparse_diffuse = false) const;
 };
 
 /// Uses an independent 32 x 192 fan by default, with at most 262144 rays.

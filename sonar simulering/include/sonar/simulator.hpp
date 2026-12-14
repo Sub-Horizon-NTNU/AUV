@@ -59,7 +59,29 @@ struct ObstacleBox {
 };
 Vec3 rotate_obstacle_offset(const ObstacleBox &obstacle, Vec3 offset);
 
+struct RayContact;
+// Repeated queries borrow an immutable scene and skip groups of distant solids.
+// Keep input order so tied contacts and recorded obstacle IDs stay deterministic.
+class ObstacleQuery {
+  public:
+    explicit ObstacleQuery(const std::vector<ObstacleBox> &scene, bool index = true);
+    ObstacleQuery(std::vector<ObstacleBox> &&, bool = true) = delete;
+    const ObstacleBox &operator[](std::size_t i) const { return scene_[i]; }
+    std::size_t size() const { return scene_.size(); }
+    bool empty() const { return scene_.empty(); }
+  private:
+    friend RayContact next_contact(Vec3, Vec3, const Pool &, const ObstacleQuery &);
+    friend bool obstacle_blocks_segment(const ObstacleQuery &, Vec3, Vec3);
+    template<class Visitor> bool visit(Vec3 start, Vec3 end, Visitor visit_candidate) const;
+    const std::vector<ObstacleBox> &scene_;
+    struct Bounds { Vec3 lo, hi; };
+    std::vector<Bounds> groups_;
+};
+
 // Shared by echo tracing and the diagnostic wavefront. Direction is a unit vector.
+RayContact next_contact(Vec3 origin, Vec3 direction, const Pool &pool, const ObstacleQuery &boxes);
+bool obstacle_blocks_segment(const ObstacleQuery &boxes, Vec3 start, Vec3 end);
+
 struct RayContact {
     Vec3 position_m;
     double distance_m{};
@@ -74,6 +96,8 @@ struct RayContact {
 RayContact next_contact(Vec3 origin, Vec3 direction, const Pool &pool,
                         const std::vector<ObstacleBox> &boxes);
 bool obstacle_blocks_segment(const std::vector<ObstacleBox> &boxes, Vec3 start, Vec3 end);
+// Conservative candidates for any segment inside the axis-aligned bounds.
+std::vector<ObstacleBox> obstacles_in_bounds(const std::vector<ObstacleBox> &boxes, Vec3 lo, Vec3 hi);
 
 struct Pose {
     // Right-handed pool frame: x/y horizontal, z up; floor z=0, surface z=depth_m.
@@ -159,6 +183,7 @@ struct Config {
     unsigned obstacle_count{};
     unsigned moving_obstacle_count{}; // First N boxes follow seeded paths.
     unsigned obstacle_seed{42};
+    unsigned course_seed{}; // 0 preserves the handbook placement.
     double obstacle_time_s{};
     unsigned varied_obstacles{}; // 0–3: generic layouts, 4–5: RoboSub practice and finals.
     unsigned pool_fixture{}; // 0: none, 1: steps, 2: wall bench.

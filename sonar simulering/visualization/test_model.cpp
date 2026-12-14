@@ -172,6 +172,10 @@ void sonar_mission_planning() {
     m.position = {6,15};
     m.obstacles = {{7,14}};
     check(m.plan(0.65) && !m.path.empty(), "a safe observation area is reachable");
+    for (const auto cell : {viewer::Mission::Cell::Goal, viewer::Mission::Cell::Blocked,
+                            viewer::Mission::Cell::Expanded})
+        check(std::find(m.grid.begin(), m.grid.end(), cell) != m.grid.end(),
+              "the planner view records goals, exclusions and expanded cells");
     for (const auto &point : m.path)
         check(std::hypot(point[0]-7,point[1]-14)>=0.65, "field avoids obstacle margin");
     for (int i=0; i<1000 && m.next<m.path.size(); ++i) {
@@ -184,17 +188,46 @@ void sonar_mission_planning() {
           "route stops in the observation ring");
     m.obstacles = {{10,11}};
     check(!m.plan(4.), "a fully blocked goal cannot receive a path");
+    m.position = {10,13.7};
+    m.previous_stop = m.position;
+    m.inspection_focus = viewer::PointXY{10,11};
+    check(m.plan(0.65) && !m.path.empty() && std::abs(m.path.back()[0]-10)>1.3 &&
+          std::hypot(m.path.back()[0]-10,m.path.back()[1]-11)<2.5,
+          "inspection approaches from the side when the near ring is clear");
+    m.first_view = {{{10,11},1.,3}};
+    m.hypotheses = {{{11,11},1.2,3},{{10.2,11},1.,4}};
+    m.compare_views();
+    check(m.hypotheses.size()==1 && std::abs(m.hypotheses[0].point[0]-10.1)<1e-6,
+          "only mutually supported centres contribute to Recon");
+    m.reset(sonar::robosub_2026_layout);
+    m.task = 2;
+    m.position = {10,18};
+    for (int x=0; x<=50; ++x) m.obstacles.push_back({double(x),15});
+    check(!m.plan(0.65) && m.plan(0.65,true) && m.scouting && !m.path.empty() &&
+          std::abs(m.path.back()[0]-10)>=0.9 && m.path.back()[1]>15,
+          "a blocked approach gets a lateral viewpoint on the reachable side");
     viewer::Model model({});
     sonar::select_robosub_course(model.config,sonar::robosub_2026_finals);
+    model.wavefront_mode = true;
+    const auto first = (model.ping.angle_grad + 1) % 400;
     model.start_mission();
     const auto start = model.config.pose.position_m;
     model.tick(2*viewer::ping360_heading_interval(model.config.settings));
     check(model.mission.headings==2 && model.mission.phase==viewer::MissionPhase::Calibrate,
           "calibration uses actual ping timing");
+    check(model.wavefront_mode && model.emitted_fronts.size() == 1 &&
+          model.emitted_fronts.front().angle_grad == first &&
+          model.emitted_fronts.front().age_s > 0, "mission animates the first actual transmission");
+    const auto age = model.emitted_fronts.front().age_s;
     model.mission.paused = true;
     model.tick(20);
     near(model.config.pose.position_m,start,"calibration never moves the vehicle");
     check(model.mission.headings==2,"paused mission does not collect samples");
+    check(model.emitted_fronts.front().age_s == age, "paused mission freezes the wavefront");
+    model.mission.paused = false;
+    model.tick(0.5);
+    check(model.emitted_fronts.size() > 1 && model.emitted_fronts.front().age_s > age &&
+          model.emitted_fronts.front().angle_grad == first, "resuming keeps prior launch bearings");
     model.stop_mission();
     check(!model.mission.active(),"manual stop cancels acquisition");
 }
@@ -700,6 +733,9 @@ int main() {
         for (const auto &dimensions :
              {std::pair<int, int>{1000, 700}, {1280, 800}, {1600, 900}, {1920, 1080}}) {
             const auto layout = viewer::calculate_layout(dimensions.first, dimensions.second);
+            const auto wide = viewer::calculate_layout(dimensions.first, dimensions.second, false, true);
+            check(wide.image_panel.width == 0 && wide.ray_panel.width == wide.transport.width &&
+                  wide.world.width > 2 * layout.world.width, "hidden sonar gives world the full width");
             const auto expanded =
                 viewer::calculate_layout(dimensions.first, dimensions.second, true);
             for (const auto area :

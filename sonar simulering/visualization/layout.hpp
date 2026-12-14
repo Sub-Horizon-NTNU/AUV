@@ -27,7 +27,7 @@ struct Layout {
 
 // Native pixel rectangles, recomputed on resize. The sonar image remains square;
 // the ray viewport changes aspect and has a matching native render target.
-inline Layout calculate_layout(int width, int height, bool profile_open = false) {
+inline Layout calculate_layout(int width, int height, bool profile_open = false, bool hide_sonar = false) {
     const float w = static_cast<float>(width);
     const float h = static_cast<float>(height);
     const float scale = std::clamp(std::min(w / 1440.0F, h / 900.0F), 0.78F, 1.45F);
@@ -43,7 +43,7 @@ inline Layout calculate_layout(int width, int height, bool profile_open = false)
     const float visual_h = available_h - transport_h - profile_h - (profile_open ? 2 : 1) * gap;
     const float half_w = (left_w - gap) / 2;
     const float top = header_h;
-    const Box ray{margin, top, half_w, visual_h};
+    const Box ray{margin, top, hide_sonar ? left_w : half_w, visual_h};
     const Box image_panel{margin + half_w + gap, top, half_w, visual_h};
     const float toolbar = 2 * std::max(25.0F, 29 * scale) + 20 * scale;
     const float image_top = toolbar + 22;
@@ -56,8 +56,8 @@ inline Layout calculate_layout(int width, int height, bool profile_open = false)
             {margin, margin, w - 2 * margin, header_h - margin},
             ray,
             {ray.x + 1, ray.y + toolbar, ray.width - 2, ray.height - toolbar - 32 * scale},
-            image_panel,
-            image,
+            hide_sonar ? Box{} : image_panel,
+            hide_sonar ? Box{} : image,
             {margin, top + visual_h + gap, left_w, transport_h},
             {margin, top + visual_h + gap + transport_h + gap, left_w, profile_h},
             {right_x, top, right_w, drawer_h},
