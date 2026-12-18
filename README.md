@@ -4,6 +4,13 @@ Utvikling av en autonom undervannsfarkost for RoboSub.
 
 **[Åpne prosjektets Wiki](https://github.com/Sub-Horizon-NTNU/AUV/wiki)** for systemoversikt, oppgaver og krav, hardware, software, testing og beslutninger.
 
+## Sonarsimulering
+
+- [Ping360-simulator, oppsett og bruk](sonar%20simulering/README.md)
+- [Test av målsøk og lokalisering](sonar%20simulering/docs/autonomy.md)
+- [Sammenligning med opptak fra Ping360](sonar%20simulering/docs/aberdeen.md)
+- [VS Code-arbeidsområde](Sonar.code-workspace)
+
 ## Hvor hører ting hjemme?
 
 | Sted | Innhold |

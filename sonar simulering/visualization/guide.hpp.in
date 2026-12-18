@@ -1,0 +1,5 @@
+#pragma once
+
+namespace viewer {
+inline constexpr char controls_markdown[] = R"guide(@CONTROLS_MD@)guide";
+}
